@@ -34,8 +34,34 @@ _SEARCH_CACHE_TTL = 300
 _HTTP_SESSIONS = {}
 _SEARCH_SEMS = {}
 _DOWNLOAD_SEMS = {}
+_KEEPALIVE_TASKS = {}
 _SERVER_LOAD_LEVEL = "normal"
 _VIDEOS_SEARCH_FAIL_UNTIL = 0.0
+
+
+async def _render_keepalive_loop():
+    """Keep Render API warm while bot runs so idle queries don't hit 60-90s cold starts."""
+    while True:
+        try:
+            await asyncio.sleep(540)
+            session = _get_http_session()
+            async with session.get(f"{API_URL}/health", timeout=aiohttp.ClientTimeout(total=12)):
+                pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+
+def _ensure_keepalive_task():
+    try:
+        loop = asyncio.get_running_loop()
+        key = id(loop)
+        task = _KEEPALIVE_TASKS.get(key)
+        if task is None or task.done():
+            _KEEPALIVE_TASKS[key] = loop.create_task(_render_keepalive_loop())
+    except Exception:
+        pass
 
 
 def _loop_sem(bucket: dict, limit: int) -> asyncio.Semaphore:
@@ -68,6 +94,7 @@ def _get_http_session() -> aiohttp.ClientSession:
     connector = aiohttp.TCPConnector(limit=48, ttl_dns_cache=300, keepalive_timeout=60)
     sess = aiohttp.ClientSession(connector=connector)
     _HTTP_SESSIONS[key] = sess
+    _ensure_keepalive_task()
     return sess
 
 
@@ -196,15 +223,19 @@ async def _get_json_with_wakeup(
     session: aiohttp.ClientSession,
     url: str,
     params: dict = None,
-    timeout: int = 90,
-    max_attempts: int = 5,
+    timeout: int = 35,
+    max_attempts: int = 4,
 ) -> dict:
-    """GET JSON while tolerating Render Free cold-start HTML/502/503/504 responses."""
-    req_timeout = aiohttp.ClientTimeout(total=min(timeout, 90))
+    """GET JSON while tolerating Render Free cold-start HTML/502/503/504 responses within a tight budget."""
+    _ensure_keepalive_task()
+    deadline = asyncio.get_running_loop().time() + min(max(timeout, 12), 45)
+    per_req = aiohttp.ClientTimeout(total=min(max(timeout, 10), 22))
     last_err = ""
     for attempt in range(max_attempts):
+        if asyncio.get_running_loop().time() >= deadline:
+            break
         try:
-            async with session.get(url, params=params, timeout=req_timeout) as resp:
+            async with session.get(url, params=params, timeout=per_req) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if resp.status == 200 and "json" in ctype:
                     data = await resp.json(content_type=None)
@@ -213,14 +244,14 @@ async def _get_json_with_wakeup(
                 last_err = f"HTTP {resp.status} ({ctype}): {body_preview}"
                 # Render waking interstitial serves 200 text/html or 502/503/504 temporarily.
                 if (resp.status in RETRYABLE_HTTP_STATUS or "html" in ctype) and attempt < max_attempts - 1:
-                    await asyncio.sleep(min(8, 3 + attempt * 2))
+                    await asyncio.sleep(min(4, 1.5 + attempt))
                     continue
                 print(f"[Youtube] JSON request failed {url}: {last_err}", flush=True)
                 return {}
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
-            if attempt < max_attempts - 1:
-                await asyncio.sleep(3)
+            if attempt < max_attempts - 1 and asyncio.get_running_loop().time() + 2 < deadline:
+                await asyncio.sleep(1.5)
                 continue
             print(f"[Youtube] JSON request error {url}: {last_err}", flush=True)
             return {}

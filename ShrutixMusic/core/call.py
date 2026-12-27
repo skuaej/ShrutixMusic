@@ -143,13 +143,31 @@ class Call(PyTgCalls):
             self._chat_locks[chat_id] = lock
         return lock
 
-    async def _play(self, assistant, chat_id: int, stream, attempts: int = PLAY_ATTEMPTS):
+    async def _refresh_vc_cache(self, assistant, chat_id: int):
+        """Force PyTgCalls to drop stale GroupCall cache and re-resolve the group peer."""
+        try:
+            mt_app = getattr(assistant, "_app", None)
+            if mt_app is not None:
+                cache = getattr(mt_app, "_cache", None)
+                if cache is not None and hasattr(cache, "drop_cache"):
+                    cache.drop_cache(chat_id)
+                client = getattr(mt_app, "_app", None)
+                if client is not None and hasattr(client, "resolve_peer"):
+                    try:
+                        await client.resolve_peer(chat_id)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    async def _play(self, assistant, chat_id: int, stream, attempts: int = PLAY_ATTEMPTS, auto_start: bool = False):
+        await self._refresh_vc_cache(assistant, chat_id)
         for attempt in range(1, attempts + 1):
             try:
                 return await assistant.play(
                     chat_id,
                     stream,
-                    config=GroupCallConfig(auto_start=False),
+                    config=GroupCallConfig(auto_start=auto_start),
                 )
             except asyncio.TimeoutError:
                 reap_stale_probes(PROBE_REAP_AGE)
@@ -160,7 +178,7 @@ class Call(PyTgCalls):
                         attempts,
                     )
                     raise
-                await asyncio.sleep(attempt * 2)
+                await asyncio.sleep(min(3, attempt))
 
     async def _prepare_source(self, source, _):
         if await validate_local_media(source):
@@ -170,9 +188,21 @@ class Call(PyTgCalls):
 
     async def _assistant_join(self, assistant, chat_id: int, stream, _):
         try:
-            await self._play(assistant, chat_id, stream)
+            await self._play(assistant, chat_id, stream, attempts=2, auto_start=False)
         except NoActiveGroupCall:
-            raise AssistantErr(_["call_8"])
+            # Refresh peer/GroupCall cache and retry, then try auto_start=True if assistant can start VC.
+            await self._refresh_vc_cache(assistant, chat_id)
+            try:
+                await self._play(assistant, chat_id, stream, attempts=1, auto_start=False)
+                return
+            except NoActiveGroupCall:
+                pass
+            try:
+                await self._play(assistant, chat_id, stream, attempts=1, auto_start=True)
+                return
+            except Exception as exc:
+                LOGGER(__name__).warning("VC join/auto-start failed for chat %s: %s", chat_id, exc)
+                raise AssistantErr(_["call_8"])
         except asyncio.TimeoutError:
             raise AssistantErr(_["play_14"])
 
