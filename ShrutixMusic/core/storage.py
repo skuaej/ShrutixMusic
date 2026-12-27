@@ -22,9 +22,21 @@ def _int_env(name, default):
 MIN_FREE_MB = _int_env("MIN_FREE_MB", 400)
 MAX_CACHE_MB = _int_env("MAX_CACHE_MB", 2048)
 FILE_TTL_MIN = _int_env("FILE_TTL_MIN", 120)
-JANITOR_INTERVAL = _int_env("JANITOR_INTERVAL", 300)
+JANITOR_INTERVAL = _int_env("JANITOR_INTERVAL", 60)
+MAX_DISK_USAGE_PCT = float(os.environ.get("MAX_DISK_USAGE_PCT", "78"))
+DISK_TRIM_TO_PCT = float(os.environ.get("DISK_TRIM_TO_PCT", "65"))
 RECENT_GUARD = 300
 RECENT_GUARD_AGGRESSIVE = 60
+
+
+def disk_usage_pct(path="."):
+    try:
+        du = shutil.disk_usage(os.path.abspath(path))
+        if du.total <= 0:
+            return 0.0
+        return ((du.total - du.free) / du.total) * 100.0
+    except OSError:
+        return 0.0
 
 
 def free_bytes(path="."):
@@ -103,8 +115,10 @@ def protected_paths():
 def cleanup(startup=False, aggressive=False):
     now = time.time()
     keep = set() if startup else protected_paths()
-    guard = 0 if startup else (RECENT_GUARD_AGGRESSIVE if aggressive else RECENT_GUARD)
-    ttl = 0 if (startup or aggressive) else FILE_TTL_MIN * 60
+    used_pct = disk_usage_pct()
+    high_disk = used_pct >= MAX_DISK_USAGE_PCT
+    guard = 0 if (startup or high_disk) else (RECENT_GUARD_AGGRESSIVE if aggressive else RECENT_GUARD)
+    ttl = 0 if (startup or aggressive or high_disk) else FILE_TTL_MIN * 60
     entries = sorted(_iter_files(), key=lambda entry: entry[2])
     removed = 0
     freed = 0
@@ -123,11 +137,23 @@ def cleanup(startup=False, aggressive=False):
         candidates.append((path, size))
     limit = MAX_CACHE_MB * MEGABYTE
     floor = MIN_FREE_MB * MEGABYTE
-    free_now = free_bytes()
+    try:
+        du = shutil.disk_usage(os.path.abspath("."))
+        disk_total = du.total
+        disk_free = du.free
+    except OSError:
+        disk_total = 0
+        disk_free = None
     for path, size in candidates:
         over_cache = total > limit
-        low_disk = free_now is not None and free_now + freed < floor
-        if not over_cache and not low_disk:
+        low_disk = disk_free is not None and disk_free + freed < floor
+        cur_pct = (
+            ((disk_total - (disk_free + freed)) / disk_total) * 100.0
+            if (disk_total and disk_free is not None)
+            else 0.0
+        )
+        over_pct = cur_pct > DISK_TRIM_TO_PCT and used_pct >= MAX_DISK_USAGE_PCT
+        if not over_cache and not low_disk and not over_pct:
             break
         if _silent_remove(path):
             removed += 1
@@ -135,16 +161,18 @@ def cleanup(startup=False, aggressive=False):
             total -= size
     if removed:
         LOGGER(__name__).info(
-            "Storage cleanup removed %s file(s), freed %.1f MB", removed, freed / MEGABYTE
+            "Storage cleanup removed %s file(s), freed %.1f MB (disk=%.1f%%)",
+            removed,
+            freed / MEGABYTE,
+            disk_usage_pct(),
         )
     return removed, freed
 
 
 def ensure_space(required=0):
     free = free_bytes()
-    if free is None:
-        return True
-    if free >= MIN_FREE_MB * MEGABYTE + required:
+    pct = disk_usage_pct()
+    if free is not None and free >= MIN_FREE_MB * MEGABYTE + required and pct < MAX_DISK_USAGE_PCT:
         return True
     cleanup(aggressive=True)
     free = free_bytes()

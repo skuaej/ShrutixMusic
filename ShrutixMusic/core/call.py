@@ -118,6 +118,24 @@ class Call(PyTgCalls):
         )
         self._chat_locks = {}
 
+    def _adaptive_qualities(self, video: bool = False):
+        """Lower video/audio bitrate automatically under high concurrent VC or CPU load to prevent audio dropouts."""
+        try:
+            import psutil
+            cpu_pct = psutil.cpu_percent(interval=None)
+        except Exception:
+            cpu_pct = 0.0
+        active_chats = sum(1 for q in db.values() if q)
+        active_videos = sum(
+            1 for q in db.values()
+            if q and str((q[0] or {}).get("streamtype") or "").lower() == "video"
+        )
+        if active_chats >= 5 or active_videos >= 3 or cpu_pct >= 88.0:
+            return AudioQuality.MEDIUM, (VideoQuality.SD_360p if video else None)
+        if active_chats >= 3 or active_videos >= 2 or cpu_pct >= 75.0:
+            return AudioQuality.MEDIUM, (VideoQuality.SD_360p if video else None)
+        return AudioQuality.HIGH, (VideoQuality.SD_480p if video else None)
+
     def chat_lock(self, chat_id: int):
         lock = self._chat_locks.get(chat_id)
         if lock is None:
@@ -301,10 +319,11 @@ class Call(PyTgCalls):
         image: Union[bool, str] = None,
     ):
         assistant = await group_assistant(self, chat_id)
+        aq, vq = self._adaptive_qualities(bool(video))
         if video:
-            stream = MediaStream(link, audio_parameters=AudioQuality.HIGH, video_parameters=VideoQuality.SD_480p)
+            stream = MediaStream(link, audio_parameters=aq, video_parameters=vq)
         else:
-            stream = MediaStream(link, audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
+            stream = MediaStream(link, audio_parameters=aq, video_flags=MediaStream.Flags.IGNORE)
         await self._play(assistant, chat_id, stream)
 
     async def seek_stream(self, chat_id, file_path, to_seek, duration, mode):
@@ -342,10 +361,11 @@ class Call(PyTgCalls):
         assistant = await group_assistant(self, chat_id)
         language = await get_lang(chat_id)
         _ = get_string(language)
+        aq, vq = self._adaptive_qualities(bool(video))
         if video:
-            stream = MediaStream(link, audio_parameters=AudioQuality.HIGH, video_parameters=VideoQuality.SD_480p)
+            stream = MediaStream(link, audio_parameters=aq, video_parameters=vq)
         else:
-            stream = MediaStream(link, audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
+            stream = MediaStream(link, audio_parameters=aq, video_flags=MediaStream.Flags.IGNORE)
         await self._prepare_source(link, _)
         await self._assistant_join(assistant, chat_id, stream, _)
         await add_active_chat(chat_id)
@@ -406,10 +426,11 @@ class Call(PyTgCalls):
                         original_chat_id,
                         text=_["call_6"],
                     )
+                aq, vq = self._adaptive_qualities(bool(video))
                 if video:
-                    stream = MediaStream(link, audio_parameters=AudioQuality.HIGH, video_parameters=VideoQuality.SD_480p)
+                    stream = MediaStream(link, audio_parameters=aq, video_parameters=vq)
                 else:
-                    stream = MediaStream(link, audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
+                    stream = MediaStream(link, audio_parameters=aq, video_flags=MediaStream.Flags.IGNORE)
                 try:
                     await self._play(client, chat_id, stream)
                 except Exception:
@@ -456,10 +477,11 @@ class Call(PyTgCalls):
                 if not await validate_local_media(file_path):
                     discard_file(file_path)
                     return await mystic.edit_text(_["call_6"])
+                aq, vq = self._adaptive_qualities(bool(video))
                 if video:
-                    stream = MediaStream(file_path, audio_parameters=AudioQuality.HIGH, video_parameters=VideoQuality.SD_480p)
+                    stream = MediaStream(file_path, audio_parameters=aq, video_parameters=vq)
                 else:
-                    stream = MediaStream(file_path, audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
+                    stream = MediaStream(file_path, audio_parameters=aq, video_flags=MediaStream.Flags.IGNORE)
                 try:
                     await self._play(client, chat_id, stream)
                 except:

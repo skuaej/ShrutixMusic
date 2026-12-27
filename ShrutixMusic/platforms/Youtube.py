@@ -26,9 +26,34 @@ VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|live/|embed/|v/)([a-zA-Z0-9_
 YOUTUBE_URL_RE = re.compile(r"(?:youtube\.com|youtu\.be)")
 _INFLIGHT_DOWNLOADS = {}
 _INFLIGHT_LIVE = {}
+_INFLIGHT_SEARCH = {}
 _LIVE_URL_CACHE = {}
+_SEARCH_CACHE = {}
 _LIVE_URL_TTL = 600
+_SEARCH_CACHE_TTL = 300
 _HTTP_SESSIONS = {}
+_SEARCH_SEMS = {}
+_DOWNLOAD_SEMS = {}
+_SERVER_LOAD_LEVEL = "normal"
+_VIDEOS_SEARCH_FAIL_UNTIL = 0.0
+
+
+def _loop_sem(bucket: dict, limit: int) -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    sem = bucket.get(key)
+    if sem is None:
+        sem = asyncio.Semaphore(limit)
+        bucket[key] = sem
+    return sem
+
+
+def _ensure_disk_space(required_bytes: int = 0):
+    try:
+        from ShrutixMusic.core.storage import ensure_space
+        ensure_space(required_bytes)
+    except Exception:
+        pass
 
 
 def _get_http_session() -> aiohttp.ClientSession:
@@ -40,7 +65,7 @@ def _get_http_session() -> aiohttp.ClientSession:
         return sess
     for k in [k for k, s in _HTTP_SESSIONS.items() if s.closed]:
         _HTTP_SESSIONS.pop(k, None)
-    connector = aiohttp.TCPConnector(limit=32, ttl_dns_cache=300, keepalive_timeout=60)
+    connector = aiohttp.TCPConnector(limit=48, ttl_dns_cache=300, keepalive_timeout=60)
     sess = aiohttp.ClientSession(connector=connector)
     _HTTP_SESSIONS[key] = sess
     return sess
@@ -270,14 +295,18 @@ def _find_cached_media(video_id: str, kind: str) -> Union[str, None]:
     return None
 
 
-def _build_download_params(video_id: str, kind: str) -> dict:
+def _build_download_params(video_id: str, kind: str, wait: bool = False, wait_timeout: int = 15) -> dict:
     params = {"url": video_id, "type": kind}
     if kind == "video":
-        params["format_id"] = "480p"
+        params["format_id"] = "360p" if _SERVER_LOAD_LEVEL == "high" else "480p"
+    if wait:
+        params["wait"] = "1"
+        params["wait_timeout"] = str(wait_timeout)
     return params
 
 
 async def _live_url_impl(video_id: str, kind: str, timeout: int = 75) -> Union[str, None]:
+    global _SERVER_LOAD_LEVEL
     cached = _find_cached_media(video_id, kind)
     if cached:
         return cached
@@ -290,43 +319,55 @@ async def _live_url_impl(video_id: str, kind: str, timeout: int = 75) -> Union[s
             return saved_url
         _LIVE_URL_CACHE.pop(cache_key, None)
 
-    session = _get_http_session()
-    dl_params = _build_download_params(video_id, kind)
-    dl_data = await _get_json_with_wakeup(
-        session,
-        f"{API_URL}/download",
-        params=dl_params,
-        timeout=min(timeout, 45),
-        max_attempts=4,
-    )
-    token = (dl_data or {}).get("token")
-    if not token:
-        return None
-
-    status_params = {"type": kind}
-    if dl_params.get("format_id"):
-        status_params["format_id"] = dl_params["format_id"]
-
-    deadline = asyncio.get_running_loop().time() + timeout
-    while asyncio.get_running_loop().time() < deadline:
-        st = await _get_json_with_wakeup(
+    async with _loop_sem(_DOWNLOAD_SEMS, 4):
+        session = _get_http_session()
+        dl_params = _build_download_params(video_id, kind, wait=True, wait_timeout=16)
+        dl_data = await _get_json_with_wakeup(
             session,
-            f"{API_URL}/status/{video_id}",
-            params=status_params,
-            timeout=15,
-            max_attempts=2,
+            f"{API_URL}/download",
+            params=dl_params,
+            timeout=min(timeout, 45),
+            max_attempts=4,
         )
-        state = st.get("status")
-        if state in ("ready", "idle"):
-            stream_url = f"{API_URL}/stream/{video_id}?type={kind}&token={token}"
+        load_info = (dl_data or {}).get("load") or {}
+        if load_info.get("level"):
+            _SERVER_LOAD_LEVEL = load_info["level"]
+        token = (dl_data or {}).get("token")
+        if not token:
+            return None
+
+        stream_url = f"{API_URL}/stream/{video_id}?type={kind}&token={token}"
+        if dl_data.get("ready"):
             _LIVE_URL_CACHE[cache_key] = (asyncio.get_running_loop().time(), stream_url)
             if len(_LIVE_URL_CACHE) > 200:
                 _LIVE_URL_CACHE.pop(next(iter(_LIVE_URL_CACHE)))
             return stream_url
-        if state == "failed":
-            return None
-        await asyncio.sleep(0.35)
-    return None
+
+        status_params = {"type": kind}
+        if dl_data.get("format_id"):
+            status_params["format_id"] = dl_data["format_id"]
+        elif dl_params.get("format_id"):
+            status_params["format_id"] = dl_params["format_id"]
+
+        deadline = asyncio.get_running_loop().time() + timeout
+        while asyncio.get_running_loop().time() < deadline:
+            st = await _get_json_with_wakeup(
+                session,
+                f"{API_URL}/status/{video_id}",
+                params=status_params,
+                timeout=15,
+                max_attempts=2,
+            )
+            state = st.get("status")
+            if state in ("ready", "idle"):
+                _LIVE_URL_CACHE[cache_key] = (asyncio.get_running_loop().time(), stream_url)
+                if len(_LIVE_URL_CACHE) > 200:
+                    _LIVE_URL_CACHE.pop(next(iter(_LIVE_URL_CACHE)))
+                return stream_url
+            if state == "failed":
+                return None
+            await asyncio.sleep(0.35)
+        return None
 
 
 def _ensure_live_task(video_id: str, kind: str, timeout: int = 75):
@@ -345,9 +386,11 @@ def _ensure_live_task(video_id: str, kind: str, timeout: int = 75):
 
 
 async def _download_media_impl(video_id: str, kind: str, timeout: int) -> str:
+    global _SERVER_LOAD_LEVEL
     cached_local = _find_cached_media(video_id, kind)
     if cached_local:
         return cached_local
+    _ensure_disk_space(20 * 1024 * 1024)
 
     is_audio = kind == "audio"
     external = AUDIO_DOWNLOAD_PATH if is_audio else VIDEO_DOWNLOAD_PATH
@@ -356,15 +399,19 @@ async def _download_media_impl(video_id: str, kind: str, timeout: int) -> str:
     temp_path = os.path.join(DOWNLOAD_DIR, f"{video_id}.{kind}.part")
 
     try:
-        session = _get_http_session()
-        dl_params = _build_download_params(video_id, kind)
-        dl_data = await _get_json_with_wakeup(
-            session,
-            f"{API_URL}/download",
-            params=dl_params,
-            timeout=min(timeout, 60),
-            max_attempts=4,
-        )
+        async with _loop_sem(_DOWNLOAD_SEMS, 4):
+            session = _get_http_session()
+            dl_params = _build_download_params(video_id, kind, wait=True, wait_timeout=15)
+            dl_data = await _get_json_with_wakeup(
+                session,
+                f"{API_URL}/download",
+                params=dl_params,
+                timeout=min(timeout, 60),
+                max_attempts=4,
+            )
+            load_info = (dl_data or {}).get("load") or {}
+            if load_info.get("level"):
+                _SERVER_LOAD_LEVEL = load_info["level"]
 
         token = (dl_data or {}).get("token")
         if not token:
@@ -575,30 +622,55 @@ class YouTubeAPI:
         return link.strip()
 
     async def _search_results(self, link: str, limit: int = 1) -> list:
-        items = []
-        if VideosSearch is not None:
-            try:
-                results = VideosSearch(link, limit=limit)
-                raw = (await asyncio.wait_for(results.next(), timeout=4.0)).get("result") or []
-                for r in raw:
-                    if not r or not r.get("id"):
-                        continue
-                    dur = r.get("duration") or "0:00"
-                    thumbs = r.get("thumbnails") or []
-                    thumb = (thumbs[0].get("url") if thumbs else "").split("?")[0]
-                    items.append({
-                        "id": r["id"],
-                        "title": r.get("title") or "Unknown",
-                        "duration": dur,
-                        "duration_seconds": int(time_to_seconds(dur)) if dur else 0,
-                        "thumbnail": thumb,
-                        "link": r.get("link") or f"https://www.youtube.com/watch?v={r['id']}",
-                    })
-            except Exception:
-                items = []
-        if not items:
-            items = await _api_search_tracks(link, limit=limit)
-        return items
+        global _VIDEOS_SEARCH_FAIL_UNTIL
+        cache_key = (link.strip().lower(), int(limit))
+        now = asyncio.get_running_loop().time()
+        cached = _SEARCH_CACHE.get(cache_key)
+        if cached and now - cached[0] < _SEARCH_CACHE_TTL:
+            return cached[1]
+
+        inflight = _INFLIGHT_SEARCH.get(cache_key)
+        if inflight and not inflight.done():
+            return await asyncio.shield(inflight)
+
+        async def _run():
+            global _VIDEOS_SEARCH_FAIL_UNTIL
+            items = []
+            async with _loop_sem(_SEARCH_SEMS, 4):
+                # Skip slow local VideosSearch when it recently timed out; use Render /search directly.
+                if VideosSearch is not None and asyncio.get_running_loop().time() >= _VIDEOS_SEARCH_FAIL_UNTIL:
+                    try:
+                        results = VideosSearch(link, limit=limit)
+                        raw = (await asyncio.wait_for(results.next(), timeout=1.8)).get("result") or []
+                        for r in raw:
+                            if not r or not r.get("id"):
+                                continue
+                            dur = r.get("duration") or "0:00"
+                            thumbs = r.get("thumbnails") or []
+                            thumb = (thumbs[0].get("url") if thumbs else "").split("?")[0]
+                            items.append({
+                                "id": r["id"],
+                                "title": r.get("title") or "Unknown",
+                                "duration": dur,
+                                "duration_seconds": int(time_to_seconds(dur)) if dur else 0,
+                                "thumbnail": thumb,
+                                "link": r.get("link") or f"https://www.youtube.com/watch?v={r['id']}",
+                            })
+                    except Exception:
+                        _VIDEOS_SEARCH_FAIL_UNTIL = asyncio.get_running_loop().time() + 180.0
+                        items = []
+                if not items:
+                    items = await _api_search_tracks(link, limit=limit)
+            if items:
+                _SEARCH_CACHE[cache_key] = (asyncio.get_running_loop().time(), items)
+                if len(_SEARCH_CACHE) > 200:
+                    _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
+            return items
+
+        task = asyncio.ensure_future(_run())
+        _INFLIGHT_SEARCH[cache_key] = task
+        task.add_done_callback(lambda t, k=cache_key: _INFLIGHT_SEARCH.pop(k, None) if _INFLIGHT_SEARCH.get(k) is t else None)
+        return await asyncio.shield(task)
 
     async def details(self, link: str, videoid: Union[bool, str] = None):
         link = self._clean_query(link, videoid)
