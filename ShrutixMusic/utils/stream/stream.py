@@ -36,6 +36,34 @@ def _start_queue_bg_download(vidid: str, video: bool = False):
     return start_queue_bg_download(vidid, bool(video))
 
 
+def _queue_limit() -> int:
+    raw = (
+        getattr(config, "MAX_QUEUE_LIMIT", None)
+        or getattr(config, "QUEUE_LIMIT", None)
+        or getattr(config, "PLAYLIST_FETCH_LIMIT", 6)
+    )
+    try:
+        return max(1, int(raw or 6))
+    except (TypeError, ValueError):
+        return 6
+
+
+def _queued_count(chat_id: int) -> int:
+    tracks = db.get(chat_id) or []
+    return max(len(tracks) - 1, 0)
+
+
+def _ensure_queue_space(chat_id: int, forceplay=None):
+    if forceplay:
+        return
+    q_limit = _queue_limit()
+    if _queued_count(chat_id) >= q_limit:
+        raise AssistantErr(
+            f"» ǫᴜᴇᴜᴇ ɪs ғᴜʟʟ (ᴍᴀxɪᴍᴜᴍ <b>{q_limit}</b> ᴛʀᴀᴄᴋs ᴀʟʟᴏᴡᴇᴅ).\n"
+            f"ᴡᴀɪᴛ ғᴏʀ ᴀ sᴏɴɢ ᴛᴏ ғɪɴɪsʜ ᴏʀ ᴜsᴇ /skip."
+        )
+
+
 async def _fetch(_, chat_id, vidid, mystic, video, live=True):
     status = True if video else None
     task = asyncio.ensure_future(
@@ -125,9 +153,13 @@ async def _stream(
     if streamtype == "playlist":
         msg = f"{_['play_19']}\n\n"
         limit = max(1, int(getattr(config, "PLAYLIST_FETCH_LIMIT", 6) or 6))
+        q_limit = _queue_limit()
+        if await is_active_chat(chat_id):
+            _ensure_queue_space(chat_id, forceplay)
         added = 0
         count = 0
         position = 0
+        queue_capped = False
         for search in result:
             if added >= limit:
                 break
@@ -147,6 +179,9 @@ async def _stream(
             if duration_sec > config.DURATION_LIMIT:
                 continue
             if await is_active_chat(chat_id):
+                if not forceplay and _queued_count(chat_id) >= q_limit:
+                    queue_capped = True
+                    break
                 await put_queue(
                     chat_id,
                     original_chat_id,
@@ -228,6 +263,8 @@ async def _stream(
             upl = close_markup(_)
             requester_mention = f'<a href="tg://user?id={user_id}">{html.escape(str(user_name))}</a>'
             queue_caption = f"{_['play_21'].format(position, link)}\n<b>👤 Rᴇǫᴜᴇsᴛᴇᴅ Bʏ :</b> {requester_mention}"
+            if queue_capped:
+                queue_caption += f"\n⚠️ ǫᴜᴇᴜᴇ ʟɪᴍɪᴛ ({q_limit}) ʀᴇᴀᴄʜᴇᴅ."
             try:
                 carbon = await Carbon.generate(car, randint(100, 10000000))
                 return await nand.send_photo(
@@ -257,6 +294,7 @@ async def _stream(
             queued_immediately = False
             async with Shruti.chat_lock(chat_id):
                 if await is_active_chat(chat_id):
+                    _ensure_queue_space(chat_id, forceplay)
                     await put_queue(
                         chat_id,
                         original_chat_id,
@@ -283,6 +321,7 @@ async def _stream(
         )
         async with Shruti.chat_lock(chat_id):
             if await is_active_chat(chat_id):
+                _ensure_queue_space(chat_id, forceplay)
                 await put_queue(
                     chat_id,
                     original_chat_id,
@@ -344,6 +383,7 @@ async def _stream(
         title = result["title"]
         duration_min = result["duration_min"]
         if await is_active_chat(chat_id):
+            _ensure_queue_space(chat_id, forceplay)
             await put_queue(
                 chat_id,
                 original_chat_id,
@@ -393,6 +433,7 @@ async def _stream(
         duration_min = result["dur"]
         status = True if video else None
         if await is_active_chat(chat_id):
+            _ensure_queue_space(chat_id, forceplay)
             await put_queue(
                 chat_id,
                 original_chat_id,
@@ -443,6 +484,7 @@ async def _stream(
         duration_min = "Live Track"
         status = True if video else None
         if await is_active_chat(chat_id):
+            _ensure_queue_space(chat_id, forceplay)
             await put_queue(
                 chat_id,
                 original_chat_id,
@@ -503,6 +545,7 @@ async def _stream(
         title = "ɪɴᴅᴇx ᴏʀ ᴍ3ᴜ8 ʟɪɴᴋ"
         duration_min = "00:00"
         if await is_active_chat(chat_id):
+            _ensure_queue_space(chat_id, forceplay)
             await put_queue_index(
                 chat_id,
                 original_chat_id,

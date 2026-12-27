@@ -64,6 +64,12 @@ PLAYLIST_FETCH_LIMIT = int(
     getenv("PLAYLIST_FETCH_LIMIT", "6")
 )
 
+MAX_QUEUE_LIMIT = int(
+    getenv("MAX_QUEUE_LIMIT")
+    or getenv("QUEUE_LIMIT")
+    or PLAYLIST_FETCH_LIMIT
+)
+
 TG_AUDIO_FILESIZE_LIMIT = int(
     getenv("TG_AUDIO_FILESIZE_LIMIT", "104857600")
 )
