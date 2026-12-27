@@ -109,27 +109,27 @@ class Call(PyTgCalls):
         self.userbot1 = userbot.one
         self.one = PyTgCalls(
             self.userbot1,
-            cache_duration=0,
+            cache_duration=100,
         )
         self.userbot2 = userbot.two
         self.two = PyTgCalls(
             self.userbot2,
-            cache_duration=0,
+            cache_duration=100,
         )
         self.userbot3 = userbot.three
         self.three = PyTgCalls(
             self.userbot3,
-            cache_duration=0,
+            cache_duration=100,
         )
         self.userbot4 = userbot.four
         self.four = PyTgCalls(
             self.userbot4,
-            cache_duration=0,
+            cache_duration=100,
         )
         self.userbot5 = userbot.five
         self.five = PyTgCalls(
             self.userbot5,
-            cache_duration=0,
+            cache_duration=100,
         )
         self._userbots = {
             self.one: self.userbot1,
@@ -175,8 +175,11 @@ class Call(PyTgCalls):
         has_call = None
         try:
             mt_app = getattr(assistant, "_app", None)
-            client = self._userbots.get(assistant) or (
-                getattr(mt_app, "_app", None) if mt_app is not None else None
+            bind_client = getattr(mt_app, "_bind_client", None) if mt_app is not None else None
+            client = (
+                self._userbots.get(assistant)
+                or (getattr(bind_client, "_app", None) if bind_client is not None else None)
+                or (getattr(mt_app, "_app", None) if mt_app is not None else None)
             )
             if client is not None:
                 if not getattr(client, "is_connected", True) and hasattr(client, "start"):
@@ -220,8 +223,10 @@ class Call(PyTgCalls):
                     except Exception as exc:
                         LOGGER(__name__).warning("FullChat VC probe failed for chat %s: %s", chat_id, exc)
 
-            if mt_app is not None:
-                cache = getattr(mt_app, "_cache", None)
+            for holder in (mt_app, bind_client):
+                if holder is None:
+                    continue
+                cache = getattr(holder, "_cache", None)
                 if cache is not None and hasattr(cache, "drop_cache"):
                     cache.drop_cache(chat_id)
             for attr in ("_cache_user_peer", "_cache_local_peer"):
