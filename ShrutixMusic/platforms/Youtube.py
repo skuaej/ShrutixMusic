@@ -423,13 +423,21 @@ async def _download_media_impl(video_id: str, kind: str, timeout: int) -> str:
                         async for chunk in resp.content.iter_chunked(131072):
                             f.write(chunk)
 
-                    if os.path.exists(temp_path) and os.path.getsize(temp_path) > 0:
+                    if os.path.exists(temp_path) and os.path.getsize(temp_path) >= 4096:
                         if os.path.exists(final_path):
                             os.remove(final_path)
                         os.replace(temp_path, final_path)
                         return final_path
-                    _record_failure(video_id, "stream", kind, "Downloaded file was empty")
-                    print(f"[Youtube] Empty downloaded file for {video_id} ({kind})", flush=True)
+                    if os.path.exists(temp_path):
+                        try:
+                            os.remove(temp_path)
+                        except Exception:
+                            pass
+                    if attempt < 4:
+                        await asyncio.sleep(2)
+                        continue
+                    _record_failure(video_id, "stream", kind, "Downloaded file was empty or truncated (<4KB)")
+                    print(f"[Youtube] Empty/truncated downloaded file for {video_id} ({kind})", flush=True)
                     return None
             except Exception as stream_exc:
                 if attempt < 4:
