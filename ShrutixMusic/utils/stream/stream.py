@@ -23,49 +23,17 @@ from ShrutixMusic.utils.rich_stream import (
     send_now_playing_rich,
     send_queue_rich,
 )
-from ShrutixMusic.utils.stream.queue import put_queue, put_queue_index
+from ShrutixMusic.utils.stream.queue import (
+    put_queue,
+    put_queue_index,
+    start_queue_bg_download,
+)
 from ShrutixMusic.utils.thumbnails import get_thumb
 
 
-_QUEUE_BG_TASKS = {}
-
-
 def _start_queue_bg_download(vidid: str, video: bool = False):
-    """Download queued track in background after instant queue confirmation."""
-    if not vidid or len(str(vidid)) < 3:
-        return None
-    kind = "video" if video else "audio"
-    key = (str(vidid), kind)
-    existing = _QUEUE_BG_TASKS.get(key)
-    if existing and not existing.done():
-        return existing
-
-    async def _worker():
-        try:
-            await YouTube.download(
-                vidid,
-                None,
-                videoid=True,
-                video=True if video else None,
-                live=False,
-            )
-        except Exception:
-            pass
-
-    task = asyncio.ensure_future(_worker())
-    _QUEUE_BG_TASKS[key] = task
-
-    def _done(t, k=key):
-        if _QUEUE_BG_TASKS.get(k) is t:
-            _QUEUE_BG_TASKS.pop(k, None)
-        if not t.cancelled():
-            try:
-                t.exception()
-            except Exception:
-                pass
-
-    task.add_done_callback(_done)
-    return task
+    """Backward-compatible wrapper around queue pre-downloader."""
+    return start_queue_bg_download(vidid, bool(video))
 
 
 async def _fetch(_, chat_id, vidid, mystic, video, live=True):
@@ -193,8 +161,7 @@ async def _stream(
                 position = len(db.get(chat_id)) - 1
                 count += 1
                 added += 1
-                if count <= 2:
-                    _start_queue_bg_download(vidid, bool(video))
+                _start_queue_bg_download(vidid, bool(video))
                 msg += f"{count}. {title[:70]}\n"
                 msg += f"{_['play_20']} {position}\n\n"
             else:

@@ -31,6 +31,7 @@ from ShrutixMusic.utils.rich_stream import (
     update_now_playing_progress,
 )
 from ShrutixMusic.utils.stream.autoclear import auto_clean
+from ShrutixMusic.utils.stream.queue import resolve_queued_track
 from ShrutixMusic.utils.thumbnails import get_thumb
 from config import (
     BANNED_USERS,
@@ -353,16 +354,28 @@ async def del_back_playlist(client, CallbackQuery, _):
             db[chat_id][0]["markup"] = "tg"
             await CallbackQuery.edit_message_text(txt, reply_markup=close_markup(_))
         elif "vid_" in queued:
-            mystic = await CallbackQuery.message.reply_text(_["call_7"])
+            mystic = None
             try:
-                file_path, direct = await YouTube.download(
-                    videoid,
-                    mystic,
-                    videoid=True,
-                    video=status,
+                file_path, direct = await resolve_queued_track(
+                    chat_id, videoid, bool(status), mystic=None
                 )
-            except:
-                return await mystic.edit_text(_["call_6"])
+            except Exception:
+                file_path = None
+            if not file_path:
+                mystic = await CallbackQuery.message.reply_text(_["call_7"])
+                try:
+                    file_path, direct = await YouTube.download(
+                        videoid,
+                        mystic,
+                        videoid=True,
+                        video=status,
+                    )
+                except Exception:
+                    return await mystic.edit_text(_["call_6"])
+            if not file_path:
+                if mystic:
+                    return await mystic.edit_text(_["call_6"])
+                return await CallbackQuery.message.reply_text(_["call_6"])
             try:
                 image = await YouTube.thumbnail(videoid, True)
             except:
@@ -370,7 +383,9 @@ async def del_back_playlist(client, CallbackQuery, _):
             try:
                 await Shruti.skip_stream(chat_id, file_path, video=status, image=image)
             except:
-                return await mystic.edit_text(_["call_6"])
+                if mystic:
+                    return await mystic.edit_text(_["call_6"])
+                return await CallbackQuery.message.reply_text(_["call_6"])
             img = await get_thumb(videoid)
             run = await send_now_playing_rich(
                 nand,
@@ -387,7 +402,8 @@ async def del_back_playlist(client, CallbackQuery, _):
             db[chat_id][0]["mystic"] = run
             db[chat_id][0]["markup"] = "stream"
             await CallbackQuery.edit_message_text(txt, reply_markup=close_markup(_))
-            await mystic.delete()
+            if mystic:
+                await mystic.delete()
         elif "index_" in queued:
             try:
                 await Shruti.skip_stream(chat_id, videoid, video=status)

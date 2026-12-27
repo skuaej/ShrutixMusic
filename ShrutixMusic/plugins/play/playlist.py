@@ -177,6 +177,7 @@ async def _ensure_assistant(_, message: Message, chat_id: int) -> bool:
 
         links[chat_id] = invitelink
         try:
+            await userbot.get_chat(chat_id)
             await userbot.resolve_peer(chat_id)
         except Exception:
             pass

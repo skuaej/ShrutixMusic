@@ -257,6 +257,7 @@ def PlayWrapper(command):
                 links[chat_id] = invitelink
 
                 try:
+                    await userbot.get_chat(chat_id)
                     await userbot.resolve_peer(chat_id)
                 except:
                     pass

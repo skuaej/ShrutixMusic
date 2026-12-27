@@ -44,6 +44,7 @@ from ShrutixMusic.utils.rich_stream import release_mystic, send_now_playing_rich
 from ShrutixMusic.utils.stream.autoclear import auto_clean
 from ShrutixMusic.utils.stream.autoplay import discard_prefetch, try_autoplay
 from ShrutixMusic.utils.stream.history import record_played
+from ShrutixMusic.utils.stream.queue import resolve_queued_track
 from ShrutixMusic.utils.thumbnails import get_thumb
 from strings import get_string
 
@@ -108,28 +109,35 @@ class Call(PyTgCalls):
         self.userbot1 = userbot.one
         self.one = PyTgCalls(
             self.userbot1,
-            cache_duration=100,
+            cache_duration=0,
         )
         self.userbot2 = userbot.two
         self.two = PyTgCalls(
             self.userbot2,
-            cache_duration=100,
+            cache_duration=0,
         )
         self.userbot3 = userbot.three
         self.three = PyTgCalls(
             self.userbot3,
-            cache_duration=100,
+            cache_duration=0,
         )
         self.userbot4 = userbot.four
         self.four = PyTgCalls(
             self.userbot4,
-            cache_duration=100,
+            cache_duration=0,
         )
         self.userbot5 = userbot.five
         self.five = PyTgCalls(
             self.userbot5,
-            cache_duration=100,
+            cache_duration=0,
         )
+        self._userbots = {
+            self.one: self.userbot1,
+            self.two: self.userbot2,
+            self.three: self.userbot3,
+            self.four: self.userbot4,
+            self.five: self.userbot5,
+        }
         self._chat_locks = {}
 
     def _adaptive_qualities(self, video: bool = False):
@@ -163,38 +171,66 @@ class Call(PyTgCalls):
         return lock
 
     async def _refresh_vc_cache(self, assistant, chat_id: int):
-        """Ensure assistant MTProto is connected, drop stale GroupCall cache, and resolve peer."""
+        """Ensure assistant MTProto is connected, drop stale caches, and probe Telegram GroupCall."""
+        has_call = None
         try:
             mt_app = getattr(assistant, "_app", None)
-            if mt_app is not None:
-                client = getattr(mt_app, "_app", None)
-                if client is not None:
-                    if not getattr(client, "is_connected", True) and hasattr(client, "start"):
+            client = self._userbots.get(assistant) or (
+                getattr(mt_app, "_app", None) if mt_app is not None else None
+            )
+            if client is not None:
+                if not getattr(client, "is_connected", True) and hasattr(client, "start"):
+                    try:
+                        await client.start()
+                    except Exception as exc:
+                        LOGGER(__name__).warning("Assistant reconnect failed for chat %s: %s", chat_id, exc)
+                peer = None
+                if hasattr(client, "get_chat"):
+                    try:
+                        await asyncio.wait_for(client.get_chat(chat_id), timeout=8)
+                    except Exception:
+                        pass
+                if hasattr(client, "resolve_peer"):
+                    try:
+                        peer = await client.resolve_peer(chat_id)
+                    except Exception:
                         try:
-                            await client.start()
-                        except Exception as exc:
-                            LOGGER(__name__).warning("Assistant reconnect failed for chat %s: %s", chat_id, exc)
-                    if hasattr(client, "resolve_peer"):
-                        try:
-                            await client.resolve_peer(chat_id)
-                        except Exception:
-                            try:
-                                if hasattr(client, "get_chat"):
-                                    await client.get_chat(chat_id)
-                                await client.resolve_peer(chat_id)
-                            except Exception:
-                                try:
-                                    if hasattr(client, "get_dialogs"):
-                                        async for _ in client.get_dialogs(limit=50):
-                                            pass
-                                    await client.resolve_peer(chat_id)
-                                except Exception:
+                            if hasattr(client, "get_dialogs"):
+                                async for _ in client.get_dialogs(limit=50):
                                     pass
+                            peer = await client.resolve_peer(chat_id)
+                        except Exception:
+                            peer = None
+                if peer is not None and hasattr(client, "invoke"):
+                    try:
+                        from pyrogram import raw
+
+                        if hasattr(peer, "channel_id"):
+                            full = await asyncio.wait_for(
+                                client.invoke(raw.functions.channels.GetFullChannel(channel=peer)),
+                                timeout=8,
+                            )
+                            has_call = getattr(full.full_chat, "call", None) is not None
+                        elif hasattr(peer, "chat_id"):
+                            full = await asyncio.wait_for(
+                                client.invoke(raw.functions.messages.GetFullChat(chat_id=peer.chat_id)),
+                                timeout=8,
+                            )
+                            has_call = getattr(full.full_chat, "call", None) is not None
+                    except Exception as exc:
+                        LOGGER(__name__).warning("FullChat VC probe failed for chat %s: %s", chat_id, exc)
+
+            if mt_app is not None:
                 cache = getattr(mt_app, "_cache", None)
                 if cache is not None and hasattr(cache, "drop_cache"):
                     cache.drop_cache(chat_id)
+            for attr in ("_cache_user_peer", "_cache_local_peer"):
+                cache_map = getattr(assistant, attr, None)
+                if isinstance(cache_map, dict):
+                    cache_map.pop(chat_id, None)
         except Exception:
             pass
+        return has_call
 
     async def _play(self, assistant, chat_id: int, stream, attempts: int = PLAY_ATTEMPTS, auto_start: bool = False):
         await self._refresh_vc_cache(assistant, chat_id)
@@ -226,18 +262,52 @@ class Call(PyTgCalls):
         try:
             await self._play(assistant, chat_id, stream, attempts=2, auto_start=False)
         except NoActiveGroupCall:
-            # Refresh peer/GroupCall cache and retry, then try auto_start=True if assistant can start VC.
-            await self._refresh_vc_cache(assistant, chat_id)
+            has_call = await self._refresh_vc_cache(assistant, chat_id)
             try:
-                await self._play(assistant, chat_id, stream, attempts=1, auto_start=False)
-                return
-            except NoActiveGroupCall:
+                await assistant.leave_call(chat_id)
+            except Exception:
                 pass
+            if has_call is True:
+                await asyncio.sleep(0.8)
+                try:
+                    await self._play(assistant, chat_id, stream, attempts=2, auto_start=False)
+                    return
+                except NoActiveGroupCall:
+                    has_call = await self._refresh_vc_cache(assistant, chat_id)
+            else:
+                try:
+                    await self._play(assistant, chat_id, stream, attempts=1, auto_start=False)
+                    return
+                except NoActiveGroupCall:
+                    pass
             try:
                 await self._play(assistant, chat_id, stream, attempts=1, auto_start=True)
                 return
+            except asyncio.TimeoutError:
+                raise AssistantErr(_["play_14"])
             except Exception as exc:
-                LOGGER(__name__).warning("VC join/auto-start failed for chat %s: %s", chat_id, exc)
+                LOGGER(__name__).warning(
+                    "VC join/auto-start failed for chat %s (has_call=%s): %s: %s",
+                    chat_id,
+                    has_call,
+                    type(exc).__name__,
+                    exc,
+                )
+                try:
+                    await send_log(
+                        format_report(
+                            "VC join failed",
+                            {
+                                "stage": "assistant_join",
+                                "chat_id": chat_id,
+                                "has_call": has_call,
+                                "reason": f"{type(exc).__name__}: {exc}",
+                            },
+                            exc,
+                        )
+                    )
+                except Exception:
+                    pass
                 raise AssistantErr(_["call_8"])
         except asyncio.TimeoutError:
             raise AssistantErr(_["play_14"])
@@ -524,29 +594,41 @@ class Call(PyTgCalls):
                 db[chat_id][0]["mystic"] = run
                 db[chat_id][0]["markup"] = "tg"
             elif "vid_" in queued:
-                mystic = await nand.send_message(original_chat_id, _["call_7"])
+                mystic = None
                 try:
-                    file_path, direct = await YouTube.download(
-                        videoid,
-                        mystic,
-                        videoid=True,
-                        video=True if str(streamtype) == "video" else False,
+                    file_path, direct = await resolve_queued_track(
+                        chat_id, videoid, bool(video), mystic=None
                     )
-                except Exception as e:
-                    fields = pop_failure(str(videoid)) or {"video_id": videoid}
-                    fields["stage"] = "queue advance download"
-                    fields["chat_id"] = chat_id
-                    await send_log(format_report("Failed to fetch next queued track", fields, e))
-                    return await mystic.edit_text(_["call_6"])
+                except Exception:
+                    file_path = None
+                if not file_path:
+                    mystic = await nand.send_message(original_chat_id, _["call_7"])
+                    try:
+                        file_path, direct = await YouTube.download(
+                            videoid,
+                            mystic,
+                            videoid=True,
+                            video=True if str(streamtype) == "video" else False,
+                        )
+                    except Exception as e:
+                        fields = pop_failure(str(videoid)) or {"video_id": videoid}
+                        fields["stage"] = "queue advance download"
+                        fields["chat_id"] = chat_id
+                        await send_log(format_report("Failed to fetch next queued track", fields, e))
+                        return await mystic.edit_text(_["call_6"])
                 if not file_path:
                     fields = pop_failure(str(videoid)) or {"video_id": videoid}
                     fields["stage"] = "queue advance download"
                     fields["chat_id"] = chat_id
                     await send_log(format_report("Failed to fetch next queued track", fields))
-                    return await mystic.edit_text(_["call_6"])
+                    if mystic:
+                        return await mystic.edit_text(_["call_6"])
+                    return await nand.send_message(original_chat_id, _["call_6"])
                 if not await validate_local_media(file_path):
                     discard_file(file_path)
-                    return await mystic.edit_text(_["call_6"])
+                    if mystic:
+                        return await mystic.edit_text(_["call_6"])
+                    return await nand.send_message(original_chat_id, _["call_6"])
                 aq, vq = self._adaptive_qualities(bool(video))
                 if video:
                     stream = MediaStream(file_path, audio_parameters=aq, video_parameters=vq)
@@ -560,7 +642,8 @@ class Call(PyTgCalls):
                         text=_["call_6"],
                     )
                 img = await get_thumb(videoid)
-                await mystic.delete()
+                if mystic:
+                    await mystic.delete()
                 run = await send_now_playing_rich(
                     nand,
                     chat_id,
