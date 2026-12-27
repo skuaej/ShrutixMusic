@@ -237,8 +237,17 @@ class Call(PyTgCalls):
             pass
         return has_call
 
-    async def _play(self, assistant, chat_id: int, stream, attempts: int = PLAY_ATTEMPTS, auto_start: bool = False):
-        await self._refresh_vc_cache(assistant, chat_id)
+    async def _play(
+        self,
+        assistant,
+        chat_id: int,
+        stream,
+        attempts: int = PLAY_ATTEMPTS,
+        auto_start: bool = False,
+        refresh_cache: bool = True,
+    ):
+        if refresh_cache:
+            await self._refresh_vc_cache(assistant, chat_id)
         for attempt in range(1, attempts + 1):
             try:
                 return await assistant.play(
@@ -246,6 +255,12 @@ class Call(PyTgCalls):
                     stream,
                     config=GroupCallConfig(auto_start=auto_start),
                 )
+            except NoActiveGroupCall:
+                if not refresh_cache:
+                    refresh_cache = True
+                    await self._refresh_vc_cache(assistant, chat_id)
+                    continue
+                raise
             except asyncio.TimeoutError:
                 reap_stale_probes(PROBE_REAP_AGE)
                 if attempt == attempts:
@@ -467,7 +482,7 @@ class Call(PyTgCalls):
             stream = MediaStream(link, audio_parameters=aq, video_parameters=vq)
         else:
             stream = MediaStream(link, audio_parameters=aq, video_flags=MediaStream.Flags.IGNORE)
-        await self._play(assistant, chat_id, stream)
+        await self._play(assistant, chat_id, stream, refresh_cache=False)
 
     async def seek_stream(self, chat_id, file_path, to_seek, duration, mode):
         assistant = await group_assistant(self, chat_id)
@@ -483,7 +498,7 @@ class Call(PyTgCalls):
                 ffmpeg_parameters=f"-ss {to_seek} -to {duration}",
             )
         )
-        await self._play(assistant, chat_id, stream)
+        await self._play(assistant, chat_id, stream, refresh_cache=False)
 
     async def stream_call(self, link):
         assistant = await group_assistant(self, config.LOGGER_ID)
@@ -577,7 +592,7 @@ class Call(PyTgCalls):
                 else:
                     stream = MediaStream(link, audio_parameters=aq, video_flags=MediaStream.Flags.IGNORE)
                 try:
-                    await self._play(client, chat_id, stream)
+                    await self._play(client, chat_id, stream, refresh_cache=False)
                 except Exception:
                     return await nand.send_message(
                         original_chat_id,
@@ -640,7 +655,7 @@ class Call(PyTgCalls):
                 else:
                     stream = MediaStream(file_path, audio_parameters=aq, video_flags=MediaStream.Flags.IGNORE)
                 try:
-                    await self._play(client, chat_id, stream)
+                    await self._play(client, chat_id, stream, refresh_cache=False)
                 except:
                     return await nand.send_message(
                         original_chat_id,
@@ -671,7 +686,7 @@ class Call(PyTgCalls):
                     else MediaStream(videoid, audio_parameters=aq, video_flags=MediaStream.Flags.IGNORE)
                 )
                 try:
-                    await self._play(client, chat_id, stream)
+                    await self._play(client, chat_id, stream, refresh_cache=False)
                 except:
                     return await nand.send_message(
                         original_chat_id,
@@ -693,7 +708,7 @@ class Call(PyTgCalls):
                 else:
                     stream = MediaStream(queued, audio_parameters=aq, video_flags=MediaStream.Flags.IGNORE)
                 try:
-                    await self._play(client, chat_id, stream)
+                    await self._play(client, chat_id, stream, refresh_cache=False)
                 except:
                     return await nand.send_message(
                         original_chat_id,

@@ -5,7 +5,7 @@ import config
 from ShrutixMusic import YouTube, nand
 from ShrutixMusic.core.call import Shruti
 from ShrutixMusic.misc import db
-from ShrutixMusic.utils.database import get_loop
+from ShrutixMusic.utils.database import get_loop, is_thumb_enabled
 from ShrutixMusic.utils.decorators import AdminRightsCheck
 from ShrutixMusic.utils.inline import close_markup
 from ShrutixMusic.utils.rich_stream import send_now_playing_rich
@@ -112,19 +112,17 @@ async def skip(cli, message: Message, _, chat_id):
         db[chat_id][0]["seconds"] = check[0]["old_second"]
         db[chat_id][0]["speed_path"] = None
         db[chat_id][0]["speed"] = 1.0
+    mystic = await message.reply_text(_["play_1"])
+    thumb_on = await is_thumb_enabled(message.chat.id)
     if "live_" in queued:
         n, link = await YouTube.video(videoid, True)
         if n == 0:
-            return await message.reply_text(_["admin_7"].format(title))
+            return await mystic.edit_text(_["admin_7"].format(title))
         try:
-            image = await YouTube.thumbnail(videoid, True)
+            await Shruti.skip_stream(chat_id, link, video=status)
         except:
-            image = None
-        try:
-            await Shruti.skip_stream(chat_id, link, video=status, image=image)
-        except:
-            return await message.reply_text(_["call_6"])
-        img = await get_thumb(videoid)
+            return await mystic.edit_text(_["call_6"])
+        img = await get_thumb(videoid) if thumb_on else None
         run = await send_now_playing_rich(
             nand,
             chat_id,
@@ -136,11 +134,11 @@ async def skip(cli, message: Message, _, chat_id):
                 check[0]["dur"],
                 user,
             ),
+            replace=mystic,
         )
         db[chat_id][0]["mystic"] = run
         db[chat_id][0]["markup"] = "tg"
     elif "vid_" in queued:
-        mystic = None
         try:
             file_path, direct = await resolve_queued_track(
                 chat_id, videoid, bool(status), mystic=None
@@ -148,7 +146,10 @@ async def skip(cli, message: Message, _, chat_id):
         except Exception:
             file_path = None
         if not file_path:
-            mystic = await message.reply_text(_["call_7"])
+            try:
+                await mystic.edit_text(_["call_7"])
+            except Exception:
+                pass
             try:
                 file_path, direct = await YouTube.download(
                     videoid,
@@ -159,20 +160,12 @@ async def skip(cli, message: Message, _, chat_id):
             except Exception:
                 return await mystic.edit_text(_["call_6"])
         if not file_path:
-            if mystic:
-                return await mystic.edit_text(_["call_6"])
-            return await message.reply_text(_["call_6"])
+            return await mystic.edit_text(_["call_6"])
         try:
-            image = await YouTube.thumbnail(videoid, True)
+            await Shruti.skip_stream(chat_id, file_path, video=status)
         except:
-            image = None
-        try:
-            await Shruti.skip_stream(chat_id, file_path, video=status, image=image)
-        except:
-            if mystic:
-                return await mystic.edit_text(_["call_6"])
-            return await message.reply_text(_["call_6"])
-        img = await get_thumb(videoid)
+            return await mystic.edit_text(_["call_6"])
+        img = await get_thumb(videoid) if thumb_on else None
         run = await send_now_playing_rich(
             nand,
             chat_id,
@@ -184,39 +177,30 @@ async def skip(cli, message: Message, _, chat_id):
                 check[0]["dur"],
                 user,
             ),
+            replace=mystic,
         )
         db[chat_id][0]["mystic"] = run
         db[chat_id][0]["markup"] = "stream"
-        if mystic:
-            await mystic.delete()
     elif "index_" in queued:
         try:
             await Shruti.skip_stream(chat_id, videoid, video=status)
         except:
-            return await message.reply_text(_["call_6"])
+            return await mystic.edit_text(_["call_6"])
         run = await send_now_playing_rich(
             nand,
             chat_id,
             message.chat.id,
             config.STREAM_IMG_URL,
             _["stream_2"].format(user),
+            replace=mystic,
         )
         db[chat_id][0]["mystic"] = run
         db[chat_id][0]["markup"] = "tg"
     else:
-        if videoid == "telegram":
-            image = None
-        elif videoid == "soundcloud":
-            image = None
-        else:
-            try:
-                image = await YouTube.thumbnail(videoid, True)
-            except:
-                image = None
         try:
-            await Shruti.skip_stream(chat_id, queued, video=status, image=image)
+            await Shruti.skip_stream(chat_id, queued, video=status)
         except:
-            return await message.reply_text(_["call_6"])
+            return await mystic.edit_text(_["call_6"])
         if videoid == "telegram":
             run = await send_now_playing_rich(
                 nand,
@@ -228,6 +212,7 @@ async def skip(cli, message: Message, _, chat_id):
                 _["stream_1"].format(
                     config.SUPPORT_CHAT, title, check[0]["dur"], user
                 ),
+                replace=mystic,
             )
             db[chat_id][0]["mystic"] = run
             db[chat_id][0]["markup"] = "tg"
@@ -242,11 +227,12 @@ async def skip(cli, message: Message, _, chat_id):
                 _["stream_1"].format(
                     config.SUPPORT_CHAT, title, check[0]["dur"], user
                 ),
+                replace=mystic,
             )
             db[chat_id][0]["mystic"] = run
             db[chat_id][0]["markup"] = "tg"
         else:
-            img = await get_thumb(videoid)
+            img = await get_thumb(videoid) if thumb_on else None
             run = await send_now_playing_rich(
                 nand,
                 chat_id,
@@ -258,6 +244,7 @@ async def skip(cli, message: Message, _, chat_id):
                     check[0]["dur"],
                     user,
                 ),
+                replace=mystic,
             )
             db[chat_id][0]["mystic"] = run
             db[chat_id][0]["markup"] = "stream"

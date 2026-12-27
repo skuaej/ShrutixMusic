@@ -17,6 +17,7 @@ from ShrutixMusic.utils.database import (
     is_autoplay,
     is_music_playing,
     is_nonadmin_chat,
+    is_thumb_enabled,
     music_off,
     music_on,
     set_loop,
@@ -307,7 +308,10 @@ async def del_back_playlist(client, CallbackQuery, _):
                     return
         else:
             txt = f"➻ sᴛʀᴇᴀᴍ ʀᴇ-ᴘʟᴀʏᴇᴅ 🎄\n│ \n└ʙʏ : {mention} 🥀"
-        await CallbackQuery.answer()
+        await CallbackQuery.answer(
+            "⏭ Skipping..." if command == "Skip" else "↺ Replaying..."
+        )
+        thumb_on = await is_thumb_enabled(CallbackQuery.message.chat.id)
         queued = check[0]["file"]
         title = (check[0]["title"]).title()
         user = check[0]["by"]
@@ -377,16 +381,12 @@ async def del_back_playlist(client, CallbackQuery, _):
                     return await mystic.edit_text(_["call_6"])
                 return await CallbackQuery.message.reply_text(_["call_6"])
             try:
-                image = await YouTube.thumbnail(videoid, True)
-            except:
-                image = None
-            try:
-                await Shruti.skip_stream(chat_id, file_path, video=status, image=image)
+                await Shruti.skip_stream(chat_id, file_path, video=status)
             except:
                 if mystic:
                     return await mystic.edit_text(_["call_6"])
                 return await CallbackQuery.message.reply_text(_["call_6"])
-            img = await get_thumb(videoid)
+            img = await get_thumb(videoid) if thumb_on else None
             run = await send_now_playing_rich(
                 nand,
                 chat_id,
@@ -420,17 +420,8 @@ async def del_back_playlist(client, CallbackQuery, _):
             db[chat_id][0]["markup"] = "tg"
             await CallbackQuery.edit_message_text(txt, reply_markup=close_markup(_))
         else:
-            if videoid == "telegram":
-                image = None
-            elif videoid == "soundcloud":
-                image = None
-            else:
-                try:
-                    image = await YouTube.thumbnail(videoid, True)
-                except:
-                    image = None
             try:
-                await Shruti.skip_stream(chat_id, queued, video=status, image=image)
+                await Shruti.skip_stream(chat_id, queued, video=status)
             except:
                 return await CallbackQuery.message.reply_text(_["call_6"])
             if videoid == "telegram":
@@ -458,7 +449,7 @@ async def del_back_playlist(client, CallbackQuery, _):
                 db[chat_id][0]["mystic"] = run
                 db[chat_id][0]["markup"] = "tg"
             else:
-                img = await get_thumb(videoid)
+                img = await get_thumb(videoid) if thumb_on else None
                 run = await send_now_playing_rich(
                     nand,
                     chat_id,
