@@ -13,35 +13,35 @@ class Userbot(Client):
             api_id=config.API_ID,
             api_hash=config.API_HASH,
             session_string=str(config.STRING1),
-            no_updates=True,
+            no_updates=False,
         )
         self.two = Client(
             name="ShrutiXAss2",
             api_id=config.API_ID,
             api_hash=config.API_HASH,
             session_string=str(config.STRING2),
-            no_updates=True,
+            no_updates=False,
         )
         self.three = Client(
             name="ShrutiXAss3",
             api_id=config.API_ID,
             api_hash=config.API_HASH,
             session_string=str(config.STRING3),
-            no_updates=True,
+            no_updates=False,
         )
         self.four = Client(
             name="ShrutiXAss4",
             api_id=config.API_ID,
             api_hash=config.API_HASH,
             session_string=str(config.STRING4),
-            no_updates=True,
+            no_updates=False,
         )
         self.five = Client(
             name="ShrutiXAss5",
             api_id=config.API_ID,
             api_hash=config.API_HASH,
             session_string=str(config.STRING5),
-            no_updates=True,
+            no_updates=False,
         )
 
     async def start(self):

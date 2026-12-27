@@ -3,7 +3,6 @@ import os
 from datetime import datetime, timedelta
 from typing import Union
 
-from pyrogram import Client
 from pytgcalls import PyTgCalls
 from pytgcalls import filters as pt_filters
 from pytgcalls.exceptions import (
@@ -12,7 +11,7 @@ from pytgcalls.exceptions import (
 from pytgcalls.types import AudioQuality, ChatUpdate, GroupCallConfig, MediaStream, StreamEnded, VideoQuality
 
 import config
-from ShrutixMusic import LOGGER, YouTube, nand
+from ShrutixMusic import LOGGER, YouTube, nand, userbot
 from ShrutixMusic.core.error_logger import format_report, pop_failure, send_log
 from ShrutixMusic.core.mediacheck import (
     PROBE_REAP_AGE,
@@ -66,52 +65,29 @@ async def _clear_(chat_id):
 
 class Call(PyTgCalls):
     def __init__(self):
-        self.userbot1 = Client(
-            name="ShrutiXAss1",
-            api_id=config.API_ID,
-            api_hash=config.API_HASH,
-            session_string=str(config.STRING1),
-        )
+        # Reuse the already-initialized Userbot Pyrogram clients so only ONE MTProto
+        # session runs per STRING_SESSION (prevents ~1h dual-client desync/drops).
+        self.userbot1 = userbot.one
         self.one = PyTgCalls(
             self.userbot1,
             cache_duration=100,
         )
-        self.userbot2 = Client(
-            name="ShrutiXAss2",
-            api_id=config.API_ID,
-            api_hash=config.API_HASH,
-            session_string=str(config.STRING2),
-        )
+        self.userbot2 = userbot.two
         self.two = PyTgCalls(
             self.userbot2,
             cache_duration=100,
         )
-        self.userbot3 = Client(
-            name="ShrutiXAss3",
-            api_id=config.API_ID,
-            api_hash=config.API_HASH,
-            session_string=str(config.STRING3),
-        )
+        self.userbot3 = userbot.three
         self.three = PyTgCalls(
             self.userbot3,
             cache_duration=100,
         )
-        self.userbot4 = Client(
-            name="ShrutiXAss4",
-            api_id=config.API_ID,
-            api_hash=config.API_HASH,
-            session_string=str(config.STRING4),
-        )
+        self.userbot4 = userbot.four
         self.four = PyTgCalls(
             self.userbot4,
             cache_duration=100,
         )
-        self.userbot5 = Client(
-            name="ShrutiXAss5",
-            api_id=config.API_ID,
-            api_hash=config.API_HASH,
-            session_string=str(config.STRING5),
-        )
+        self.userbot5 = userbot.five
         self.five = PyTgCalls(
             self.userbot5,
             cache_duration=100,
@@ -144,19 +120,36 @@ class Call(PyTgCalls):
         return lock
 
     async def _refresh_vc_cache(self, assistant, chat_id: int):
-        """Force PyTgCalls to drop stale GroupCall cache and re-resolve the group peer."""
+        """Ensure assistant MTProto is connected, drop stale GroupCall cache, and resolve peer."""
         try:
             mt_app = getattr(assistant, "_app", None)
             if mt_app is not None:
+                client = getattr(mt_app, "_app", None)
+                if client is not None:
+                    if not getattr(client, "is_connected", True) and hasattr(client, "start"):
+                        try:
+                            await client.start()
+                        except Exception as exc:
+                            LOGGER(__name__).warning("Assistant reconnect failed for chat %s: %s", chat_id, exc)
+                    if hasattr(client, "resolve_peer"):
+                        try:
+                            await client.resolve_peer(chat_id)
+                        except Exception:
+                            try:
+                                if hasattr(client, "get_chat"):
+                                    await client.get_chat(chat_id)
+                                await client.resolve_peer(chat_id)
+                            except Exception:
+                                try:
+                                    if hasattr(client, "get_dialogs"):
+                                        async for _ in client.get_dialogs(limit=50):
+                                            pass
+                                    await client.resolve_peer(chat_id)
+                                except Exception:
+                                    pass
                 cache = getattr(mt_app, "_cache", None)
                 if cache is not None and hasattr(cache, "drop_cache"):
                     cache.drop_cache(chat_id)
-                client = getattr(mt_app, "_app", None)
-                if client is not None and hasattr(client, "resolve_peer"):
-                    try:
-                        await client.resolve_peer(chat_id)
-                    except Exception:
-                        pass
         except Exception:
             pass
 
