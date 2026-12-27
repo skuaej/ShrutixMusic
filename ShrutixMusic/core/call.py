@@ -67,6 +67,17 @@ _VC_240P = VideoParameters(width=426, height=240, frame_rate=24, adjust_by_heigh
 _VC_240P_ECO = VideoParameters(width=426, height=240, frame_rate=20, adjust_by_height=False)
 
 
+def _vc_video_preset(eco: bool = False):
+    q = (getattr(config, "VC_VIDEO_QUALITY", None) or os.environ.get("VC_VIDEO_QUALITY") or "240p").strip().lower()
+    if q == "360p":
+        return VideoQuality.SD_360p
+    if q == "480p":
+        return VideoQuality.SD_360p if eco else VideoQuality.SD_480p
+    if q == "720p":
+        return VideoQuality.SD_360p if eco else VideoQuality.HD_720p
+    return _VC_240P_ECO if eco else _VC_240P
+
+
 class Call(PyTgCalls):
     def __init__(self):
         # Reuse the already-initialized Userbot Pyrogram clients so only ONE MTProto
@@ -114,10 +125,10 @@ class Call(PyTgCalls):
             if q and str((q[0] or {}).get("streamtype") or "").lower() == "video"
         )
         if active_chats >= 10 or active_videos >= 4 or cpu_pct >= 80.0 or mem_pct >= 80.0:
-            return AudioQuality.LOW, (_VC_240P_ECO if video else None)
+            return AudioQuality.LOW, (_vc_video_preset(eco=True) if video else None)
         if active_chats >= 4 or active_videos >= 2 or cpu_pct >= 60.0 or mem_pct >= 70.0:
-            return AudioQuality.MEDIUM, (_VC_240P_ECO if video else None)
-        return AudioQuality.HIGH, (_VC_240P if video else None)
+            return AudioQuality.MEDIUM, (_vc_video_preset(eco=True) if video else None)
+        return AudioQuality.HIGH, (_vc_video_preset(eco=False) if video else None)
 
     def chat_lock(self, chat_id: int):
         lock = self._chat_locks.get(chat_id)

@@ -17,22 +17,30 @@ try:
 except Exception:
     remember_failure = None
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+
 # =============================================================================
-# API CONFIGURATION — Swap APIs cleanly by editing these values or setting env:
-# - Works with key-free Render APIs (API_KEY="") AND key/token APIs (e.g. Shruti).
-# - Supports JSON token (/download -> /stream), JSON direct URL, or raw media.
+# API CONFIGURATION (.env-friendly)
+# Set in .env or environment variables:
+#   API_URL / API_KEY (or SHRUTI_API_URL / SHRUTI_API_KEY / API_TOKEN)
+#   VC_VIDEO_QUALITY=240p (240p default for /vplay; 360p/480p also supported)
 # =============================================================================
 API_URL = (
     os.environ.get("API_URL")
     or os.environ.get("SHRUTI_API_URL")
     or "https://apis-vgdq.onrender.com"
-).rstrip("/")
+).strip().rstrip("/")
 API_KEY = (
     os.environ.get("API_KEY")
     or os.environ.get("SHRUTI_API_KEY")
+    or os.environ.get("API_TOKEN")
     or ""
 ).strip()
-VC_VIDEO_QUALITY = (os.environ.get("VC_VIDEO_QUALITY") or "240p").strip()
+VC_VIDEO_QUALITY = (os.environ.get("VC_VIDEO_QUALITY") or "240p").strip().lower()
 
 
 def _api_headers() -> dict:

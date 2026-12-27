@@ -14,7 +14,7 @@ API_HASH = getenv("API_HASH", "")
 BOT_TOKEN = getenv("BOT_TOKEN", "")
 
                         
-MONGO_DB_URI = getenv("MONGO_DB_URI", "")
+MONGO_DB_URI = getenv("MONGO_DB_URI") or getenv("MONGO_URL") or ""
 
 DURATION_LIMIT_MIN = int(getenv("DURATION_LIMIT", "60"))
 
@@ -78,6 +78,12 @@ STRING2 = getenv("STRING_SESSION2")
 STRING3 = getenv("STRING_SESSION3")
 STRING4 = getenv("STRING_SESSION4")
 STRING5 = getenv("STRING_SESSION5")
+
+API_URL = (getenv("API_URL") or getenv("SHRUTI_API_URL") or "https://apis-vgdq.onrender.com").strip().rstrip("/")
+API_KEY = (getenv("API_KEY") or getenv("SHRUTI_API_KEY") or getenv("API_TOKEN") or "").strip()
+SHRUTI_API_URL = getenv("SHRUTI_API_URL", "").strip().rstrip("/")
+SHRUTI_API_KEY = getenv("SHRUTI_API_KEY", "").strip()
+VC_VIDEO_QUALITY = (getenv("VC_VIDEO_QUALITY") or "240p").strip().lower()
 
 BANNED_USERS = filters.user()
 adminlist = {}
