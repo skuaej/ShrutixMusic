@@ -5,8 +5,17 @@ from typing import Union
 import yt_dlp
 from pyrogram.enums import MessageEntityType
 from pyrogram.types import Message
-from py_yt import VideosSearch, Playlist
+try:
+    from py_yt import VideosSearch, Playlist
+except ImportError:
+    VideosSearch = None
+    Playlist = None
 import aiohttp
+
+try:
+    from ShrutixMusic.core.error_logger import remember_failure
+except Exception:
+    remember_failure = None
 
 API_URL = os.environ.get("API_URL", "https://apis-vgdq.onrender.com").rstrip("/")
 API_KEY = os.environ.get("API_KEY", "")  # Optional compatibility export; Render API requires no key
@@ -15,6 +24,18 @@ DOWNLOAD_DIR = "downloads"
 RETRYABLE_HTTP_STATUS = (408, 425, 429, 500, 502, 503, 504)
 VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|live/|embed/|v/)([a-zA-Z0-9_-]{11})")
 YOUTUBE_URL_RE = re.compile(r"(?:youtube\.com|youtu\.be)")
+_INFLIGHT_DOWNLOADS = {}
+
+
+def _record_failure(video_id: str, stage: str, kind: str, reason: str, **extra):
+    if remember_failure is None or not video_id:
+        return
+    try:
+        report = {"stage": stage, "video_id": str(video_id), "type": kind, "reason": str(reason)[:240]}
+        report.update({k: v for k, v in extra.items() if v is not None})
+        remember_failure(str(video_id), report)
+    except Exception:
+        pass
 
 
 def _env_dir(name: str) -> str:
@@ -55,8 +76,13 @@ def _find_external(directory: str, video_id: str, extensions, resp=None):
 
 
 def time_to_seconds(time):
-    stringt = str(time)
-    return sum(int(x) * 60 ** i for i, x in enumerate(reversed(stringt.split(":"))))
+    stringt = str(time or "").strip()
+    if not stringt or not re.fullmatch(r"\d+(?::\d+)*", stringt):
+        return 0
+    try:
+        return sum(int(x) * 60 ** i for i, x in enumerate(reversed(stringt.split(":"))))
+    except Exception:
+        return 0
 
 
 def _extract_video_id(link: str) -> str:
@@ -131,6 +157,7 @@ async def _get_json_with_wakeup(
 ) -> dict:
     """GET JSON while tolerating Render Free cold-start HTML/502/503/504 responses."""
     req_timeout = aiohttp.ClientTimeout(total=min(timeout, 90))
+    last_err = ""
     for attempt in range(max_attempts):
         try:
             async with session.get(url, params=params, timeout=req_timeout) as resp:
@@ -138,15 +165,20 @@ async def _get_json_with_wakeup(
                 if resp.status == 200 and "json" in ctype:
                     data = await resp.json(content_type=None)
                     return data if isinstance(data, dict) else {}
+                body_preview = (await resp.text())[:160].replace("\n", " ")
+                last_err = f"HTTP {resp.status} ({ctype}): {body_preview}"
                 # Render waking interstitial serves 200 text/html or 502/503/504 temporarily.
                 if (resp.status in RETRYABLE_HTTP_STATUS or "html" in ctype) and attempt < max_attempts - 1:
                     await asyncio.sleep(min(8, 3 + attempt * 2))
                     continue
+                print(f"[Youtube] JSON request failed {url}: {last_err}", flush=True)
                 return {}
-        except Exception:
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
             if attempt < max_attempts - 1:
                 await asyncio.sleep(3)
                 continue
+            print(f"[Youtube] JSON request error {url}: {last_err}", flush=True)
             return {}
     return {}
 
@@ -202,11 +234,7 @@ async def _api_search_tracks(query: str, limit: int = 1) -> list:
         return out
 
 
-async def _download_media(link: str, kind: str, timeout: int) -> str:
-    video_id = _extract_video_id(link)
-    if not video_id or len(video_id) < 3:
-        return None
-
+async def _download_media_impl(video_id: str, kind: str, timeout: int) -> str:
     is_audio = kind == "audio"
     external = AUDIO_DOWNLOAD_PATH if is_audio else VIDEO_DOWNLOAD_PATH
     extensions = AUDIO_EXTENSIONS if is_audio else VIDEO_EXTENSIONS
@@ -249,61 +277,110 @@ async def _download_media(link: str, kind: str, timeout: int) -> str:
 
             token = (dl_data or {}).get("token")
             if not token:
+                reason = f"Missing download token: {dl_data}"
+                _record_failure(video_id, "download", kind, reason, request=f"GET {API_URL}/download")
+                print(f"[Youtube] {reason} ({video_id})", flush=True)
                 return None
 
             stream_url = f"{API_URL}/stream/{video_id}"
             stream_params = {"type": kind, "token": token}
 
             for attempt in range(6):
-                async with session.get(
-                    stream_url,
-                    params=stream_params,
-                    timeout=aiohttp.ClientTimeout(total=timeout),
-                ) as resp:
-                    if resp.status == 503 and attempt < 5:
-                        retry_after = resp.headers.get("Retry-After", "4")
-                        try:
-                            wait_s = max(2.0, min(10.0, float(retry_after)))
-                        except ValueError:
-                            wait_s = 4.0
-                        await asyncio.sleep(wait_s)
-                        continue
-                    if resp.status in (502, 504) and attempt < 2:
-                        await asyncio.sleep(2)
-                        continue
-                    if resp.status != 200:
+                try:
+                    async with session.get(
+                        stream_url,
+                        params=stream_params,
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                    ) as resp:
+                        if resp.status == 503 and attempt < 5:
+                            retry_after = resp.headers.get("Retry-After", "4")
+                            try:
+                                wait_s = max(2.0, min(10.0, float(retry_after)))
+                            except ValueError:
+                                wait_s = 4.0
+                            await asyncio.sleep(wait_s)
+                            continue
+                        if resp.status in (502, 504) and attempt < 4:
+                            await asyncio.sleep(3)
+                            continue
+                        if resp.status != 200:
+                            err_body = (await resp.text())[:200].replace("\n", " ")
+                            _record_failure(
+                                video_id,
+                                "stream",
+                                kind,
+                                err_body or f"HTTP {resp.status}",
+                                request=f"GET {stream_url}",
+                                http_status=resp.status,
+                            )
+                            print(f"[Youtube] Stream HTTP {resp.status} for {video_id} ({kind}): {err_body}", flush=True)
+                            return None
+
+                        if external:
+                            found = _find_external(external, video_id, extensions, resp)
+                            if found:
+                                return found
+
+                        ext = default_ext
+                        disposition = resp.content_disposition
+                        if disposition and disposition.filename and "." in disposition.filename:
+                            ext = os.path.splitext(disposition.filename)[1].lstrip(".").lower() or default_ext
+
+                        target_name = f"{video_id}_{kind}.webm" if ext == "webm" else f"{video_id}.{ext}"
+                        final_path = os.path.join(DOWNLOAD_DIR, target_name)
+                        with open(temp_path, "wb") as f:
+                            async for chunk in resp.content.iter_chunked(131072):
+                                f.write(chunk)
+
+                        if os.path.exists(temp_path) and os.path.getsize(temp_path) > 0:
+                            if os.path.exists(final_path):
+                                os.remove(final_path)
+                            os.replace(temp_path, final_path)
+                            return final_path
+                        _record_failure(video_id, "stream", kind, "Downloaded file was empty")
+                        print(f"[Youtube] Empty downloaded file for {video_id} ({kind})", flush=True)
                         return None
-
-                    if external:
-                        found = _find_external(external, video_id, extensions, resp)
-                        if found:
-                            return found
-
-                    ext = default_ext
-                    disposition = resp.content_disposition
-                    if disposition and disposition.filename and "." in disposition.filename:
-                        ext = os.path.splitext(disposition.filename)[1].lstrip(".").lower() or default_ext
-
-                    target_name = f"{video_id}_{kind}.webm" if ext == "webm" else f"{video_id}.{ext}"
-                    final_path = os.path.join(DOWNLOAD_DIR, target_name)
-                    with open(temp_path, "wb") as f:
-                        async for chunk in resp.content.iter_chunked(131072):
-                            f.write(chunk)
-
-                    if os.path.exists(temp_path) and os.path.getsize(temp_path) > 0:
-                        if os.path.exists(final_path):
-                            os.remove(final_path)
-                        os.replace(temp_path, final_path)
-                        return final_path
+                except Exception as stream_exc:
+                    if attempt < 4:
+                        await asyncio.sleep(3)
+                        continue
+                    reason = f"{type(stream_exc).__name__}: {stream_exc}"
+                    _record_failure(video_id, "stream", kind, reason, request=f"GET {stream_url}")
+                    print(f"[Youtube] Stream error for {video_id} ({kind}): {reason}", flush=True)
                     return None
         return None
-    except Exception:
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        _record_failure(video_id, "download", kind, reason)
+        print(f"[Youtube] Download exception for {video_id} ({kind}): {reason}", flush=True)
         if os.path.exists(temp_path):
             try:
                 os.remove(temp_path)
             except Exception:
                 pass
         return None
+
+
+def _ensure_download_task(video_id: str, kind: str, timeout: int):
+    key = (video_id, kind)
+    existing = _INFLIGHT_DOWNLOADS.get(key)
+    if existing and not existing.done():
+        return existing
+    task = asyncio.ensure_future(_download_media_impl(video_id, kind, timeout))
+    _INFLIGHT_DOWNLOADS[key] = task
+    task.add_done_callback(
+        lambda t, k=key: _INFLIGHT_DOWNLOADS.pop(k, None)
+        if _INFLIGHT_DOWNLOADS.get(k) is t
+        else None
+    )
+    return task
+
+
+async def _download_media(link: str, kind: str, timeout: int) -> str:
+    video_id = _extract_video_id(link)
+    if not video_id or len(video_id) < 3:
+        return None
+    return await asyncio.shield(_ensure_download_task(video_id, kind, timeout))
 
 
 async def download_song(link: str) -> str:
@@ -391,36 +468,41 @@ class YouTubeAPI:
                         return entity.url
         return None
 
+    def _clean_query(self, link: str, videoid: Union[bool, str] = None) -> str:
+        if videoid:
+            link = self.base + link
+        if YOUTUBE_URL_RE.search(link) and "&" in link:
+            link = link.split("&")[0]
+        return link.strip()
+
     async def _search_results(self, link: str, limit: int = 1) -> list:
         items = []
-        try:
-            results = VideosSearch(link, limit=limit)
-            raw = (await results.next()).get("result") or []
-            for r in raw:
-                if not r or not r.get("id"):
-                    continue
-                dur = r.get("duration") or "0:00"
-                thumbs = r.get("thumbnails") or []
-                thumb = (thumbs[0].get("url") if thumbs else "").split("?")[0]
-                items.append({
-                    "id": r["id"],
-                    "title": r.get("title") or "Unknown",
-                    "duration": dur,
-                    "duration_seconds": int(time_to_seconds(dur)) if dur else 0,
-                    "thumbnail": thumb,
-                    "link": r.get("link") or f"https://www.youtube.com/watch?v={r['id']}",
-                })
-        except Exception:
-            items = []
+        if VideosSearch is not None:
+            try:
+                results = VideosSearch(link, limit=limit)
+                raw = (await results.next()).get("result") or []
+                for r in raw:
+                    if not r or not r.get("id"):
+                        continue
+                    dur = r.get("duration") or "0:00"
+                    thumbs = r.get("thumbnails") or []
+                    thumb = (thumbs[0].get("url") if thumbs else "").split("?")[0]
+                    items.append({
+                        "id": r["id"],
+                        "title": r.get("title") or "Unknown",
+                        "duration": dur,
+                        "duration_seconds": int(time_to_seconds(dur)) if dur else 0,
+                        "thumbnail": thumb,
+                        "link": r.get("link") or f"https://www.youtube.com/watch?v={r['id']}",
+                    })
+            except Exception:
+                items = []
         if not items:
             items = await _api_search_tracks(link, limit=limit)
         return items
 
     async def details(self, link: str, videoid: Union[bool, str] = None):
-        if videoid:
-            link = self.base + link
-        if "&" in link:
-            link = link.split("&")[0]
+        link = self._clean_query(link, videoid)
         items = await self._search_results(link, limit=1)
         if not items:
             raise ValueError(f"No YouTube results found for {link}")
@@ -428,26 +510,17 @@ class YouTubeAPI:
         return r["title"], r["duration"], r["duration_seconds"], r["thumbnail"], r["id"]
 
     async def title(self, link: str, videoid: Union[bool, str] = None):
-        if videoid:
-            link = self.base + link
-        if "&" in link:
-            link = link.split("&")[0]
+        link = self._clean_query(link, videoid)
         items = await self._search_results(link, limit=1)
         return items[0]["title"] if items else None
 
     async def duration(self, link: str, videoid: Union[bool, str] = None):
-        if videoid:
-            link = self.base + link
-        if "&" in link:
-            link = link.split("&")[0]
+        link = self._clean_query(link, videoid)
         items = await self._search_results(link, limit=1)
         return items[0]["duration"] if items else None
 
     async def thumbnail(self, link: str, videoid: Union[bool, str] = None):
-        if videoid:
-            link = self.base + link
-        if "&" in link:
-            link = link.split("&")[0]
+        link = self._clean_query(link, videoid)
         items = await self._search_results(link, limit=1)
         return items[0]["thumbnail"] if items else None
 
@@ -465,6 +538,8 @@ class YouTubeAPI:
             return 0, f"Video download error: {e}"
 
     async def playlist(self, link, limit, user_id, videoid: Union[bool, str] = None):
+        if Playlist is None:
+            return []
         if videoid:
             link = self.listbase + link
         if "&" in link:
@@ -485,10 +560,7 @@ class YouTubeAPI:
         return ids
 
     async def track(self, link: str, videoid: Union[bool, str] = None):
-        if videoid:
-            link = self.base + link
-        if "&" in link:
-            link = link.split("&")[0]
+        link = self._clean_query(link, videoid)
         items = await self._search_results(link, limit=1)
         if not items:
             raise ValueError(f"No YouTube results found for {link}")
@@ -557,15 +629,26 @@ class YouTubeAPI:
         return formats_available, link
 
     async def slider(self, link: str, query_type: int, videoid: Union[bool, str] = None):
-        if videoid:
-            link = self.base + link
-        if "&" in link:
-            link = link.split("&")[0]
+        link = self._clean_query(link, videoid)
         items = await self._search_results(link, limit=10)
         if not items or query_type >= len(items):
             raise IndexError(f"No slider result at index {query_type} for {link}")
         r = items[query_type]
         return r["title"], r["duration"], r["thumbnail"], r["id"]
+
+    def prefetch(self, link: str, video: Union[bool, str] = False):
+        """Warm/download a video or audio track in the background without blocking PlayWrapper."""
+        try:
+            video_id = _extract_video_id(str(link or ""))
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", video_id):
+                return None
+            kind = "video" if video else "audio"
+            timeout = 600 if video else 300
+            task = _ensure_download_task(video_id, kind, timeout)
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            return task
+        except Exception:
+            return None
 
     async def download(
         self,
@@ -577,7 +660,9 @@ class YouTubeAPI:
         songvideo: Union[bool, str] = None,
         format_id: Union[bool, str] = None,
         title: Union[bool, str] = None,
-    ) -> str:
+        live: Union[bool, str] = None,
+        **kwargs,
+    ):
         if videoid:
             link = self.base + link
         try:
@@ -588,7 +673,8 @@ class YouTubeAPI:
             if downloaded_file:
                 return downloaded_file, True
             return None, False
-        except Exception:
+        except Exception as exc:
+            _record_failure(_extract_video_id(link), "download", "video" if (video or songvideo) else "audio", f"{type(exc).__name__}: {exc}")
             return None, False
 
 
