@@ -67,6 +67,17 @@ _VC_240P = VideoParameters(width=426, height=240, frame_rate=24, adjust_by_heigh
 _VC_240P_ECO = VideoParameters(width=426, height=240, frame_rate=20, adjust_by_height=False)
 
 
+def _vc_audio_preset(level: str = None):
+    q = (level or getattr(config, "VC_AUDIO_QUALITY", None) or os.environ.get("VC_AUDIO_QUALITY") or "low").strip().lower()
+    if q == "studio":
+        return AudioQuality.STUDIO
+    if q == "high":
+        return AudioQuality.HIGH
+    if q == "medium":
+        return AudioQuality.MEDIUM
+    return AudioQuality.LOW
+
+
 def _vc_video_preset(eco: bool = False):
     q = (getattr(config, "VC_VIDEO_QUALITY", None) or os.environ.get("VC_VIDEO_QUALITY") or "240p").strip().lower()
     if q == "360p":
@@ -124,11 +135,13 @@ class Call(PyTgCalls):
             1 for q in db.values()
             if q and str((q[0] or {}).get("streamtype") or "").lower() == "video"
         )
+        base_audio = _vc_audio_preset()
         if active_chats >= 10 or active_videos >= 4 or cpu_pct >= 80.0 or mem_pct >= 80.0:
             return AudioQuality.LOW, (_vc_video_preset(eco=True) if video else None)
         if active_chats >= 4 or active_videos >= 2 or cpu_pct >= 60.0 or mem_pct >= 70.0:
-            return AudioQuality.MEDIUM, (_vc_video_preset(eco=True) if video else None)
-        return AudioQuality.HIGH, (_vc_video_preset(eco=False) if video else None)
+            stepped = AudioQuality.LOW if base_audio == AudioQuality.LOW else AudioQuality.MEDIUM
+            return stepped, (_vc_video_preset(eco=True) if video else None)
+        return base_audio, (_vc_video_preset(eco=False) if video else None)
 
     def chat_lock(self, chat_id: int):
         lock = self._chat_locks.get(chat_id)

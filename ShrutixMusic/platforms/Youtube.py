@@ -40,6 +40,8 @@ API_KEY = (
     or os.environ.get("API_TOKEN")
     or ""
 ).strip()
+VC_AUDIO_QUALITY = (os.environ.get("VC_AUDIO_QUALITY") or "low").strip().lower()
+AUDIO_SOURCE_QUALITY = (os.environ.get("AUDIO_SOURCE_QUALITY") or "low").strip().lower()
 VC_VIDEO_QUALITY = (os.environ.get("VC_VIDEO_QUALITY") or "240p").strip().lower()
 
 
@@ -336,7 +338,7 @@ async def _fetch_details_json(session: aiohttp.ClientSession, video_id: str, tim
     return data if data.get("success") else {}
 
 
-async def _api_search_tracks(query: str, limit: int = 1) -> list:
+async def _api_search_tracks(query: str, limit: int = 1, prewarm: str = "audio") -> list:
     """Resolve metadata for a query or YouTube URL via Render API (/info or /search)."""
     raw = (query or "").strip()
     if not raw:
@@ -344,7 +346,7 @@ async def _api_search_tracks(query: str, limit: int = 1) -> list:
     vid = _extract_video_id(raw) if (YOUTUBE_URL_RE.search(raw) or re.fullmatch(r"[a-zA-Z0-9_-]{11}", raw)) else ""
     session = _get_http_session()
     if vid and re.fullmatch(r"[a-zA-Z0-9_-]{11}", vid):
-        data = await _get_json_with_wakeup(session, f"{API_URL}/info/{vid}", timeout=60, max_attempts=4)
+        data = await _get_json_with_wakeup(session, f"{API_URL}/info/{vid}", timeout=25, max_attempts=3)
         if data.get("success"):
             return [{
                 "id": data.get("video_id") or vid,
@@ -354,12 +356,19 @@ async def _api_search_tracks(query: str, limit: int = 1) -> list:
                 "thumbnail": (data.get("thumbnail") or "").split("?")[0],
                 "link": f"https://www.youtube.com/watch?v={data.get('video_id') or vid}",
             }]
+    s_params = {"q": raw, "limit": max(1, min(20, int(limit)))}
+    if int(limit) == 1 and prewarm and (not API_KEY or "onrender.com" in API_URL):
+        s_params["prewarm"] = prewarm
+        if prewarm == "audio" and AUDIO_SOURCE_QUALITY in ("low", "lowest", "eco"):
+            s_params["prewarm_fmt"] = AUDIO_SOURCE_QUALITY
+        elif prewarm == "video":
+            s_params["prewarm_fmt"] = VC_VIDEO_QUALITY or "240p"
     data = await _get_json_with_wakeup(
         session,
         f"{API_URL}/search",
-        params={"q": raw, "limit": max(1, min(20, int(limit)))},
-        timeout=60,
-        max_attempts=4,
+        params=s_params,
+        timeout=25,
+        max_attempts=3,
     )
     out = []
     for item in data.get("results") or []:
@@ -396,8 +405,11 @@ def _find_cached_media(video_id: str, kind: str) -> Union[str, None]:
 
 def _build_download_params(video_id: str, kind: str, wait: bool = False, wait_timeout: int = 15) -> dict:
     params = {"url": video_id, "type": kind}
+    is_render_api = (not API_KEY) or ("onrender.com" in API_URL)
     if kind == "video":
         params["format_id"] = VC_VIDEO_QUALITY or "240p"
+    elif is_render_api and AUDIO_SOURCE_QUALITY in ("low", "lowest", "eco"):
+        params["format_id"] = AUDIO_SOURCE_QUALITY
     if wait:
         params["wait"] = "1"
         params["wait_timeout"] = str(wait_timeout)
@@ -750,11 +762,13 @@ class YouTubeAPI:
             global _VIDEOS_SEARCH_FAIL_UNTIL
             items = []
             async with _loop_sem(_SEARCH_SEMS, 32):
-                # Skip slow local VideosSearch when it recently timed out; use Render /search directly.
-                if VideosSearch is not None and asyncio.get_running_loop().time() >= _VIDEOS_SEARCH_FAIL_UNTIL:
+                prefer_api_first = (int(limit) == 1) and ((not API_KEY) or ("onrender.com" in API_URL))
+                if prefer_api_first:
+                    items = await _api_search_tracks(link, limit=limit, prewarm="audio")
+                if not items and VideosSearch is not None and asyncio.get_running_loop().time() >= _VIDEOS_SEARCH_FAIL_UNTIL:
                     try:
                         results = VideosSearch(link, limit=limit)
-                        raw = (await asyncio.wait_for(results.next(), timeout=1.8)).get("result") or []
+                        raw = (await asyncio.wait_for(results.next(), timeout=1.0)).get("result") or []
                         for r in raw:
                             if not r or not r.get("id"):
                                 continue
@@ -772,7 +786,7 @@ class YouTubeAPI:
                     except Exception:
                         _VIDEOS_SEARCH_FAIL_UNTIL = asyncio.get_running_loop().time() + 180.0
                         items = []
-                if not items:
+                if not items and not prefer_api_first:
                     items = await _api_search_tracks(link, limit=limit)
             if items:
                 _SEARCH_CACHE[cache_key] = (asyncio.get_running_loop().time(), items)

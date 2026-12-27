@@ -83,6 +83,8 @@ API_URL = (getenv("API_URL") or getenv("SHRUTI_API_URL") or "https://apis-vgdq.o
 API_KEY = (getenv("API_KEY") or getenv("SHRUTI_API_KEY") or getenv("API_TOKEN") or "").strip()
 SHRUTI_API_URL = getenv("SHRUTI_API_URL", "").strip().rstrip("/")
 SHRUTI_API_KEY = getenv("SHRUTI_API_KEY", "").strip()
+VC_AUDIO_QUALITY = (getenv("VC_AUDIO_QUALITY") or "low").strip().lower()
+AUDIO_SOURCE_QUALITY = (getenv("AUDIO_SOURCE_QUALITY") or "low").strip().lower()
 VC_VIDEO_QUALITY = (getenv("VC_VIDEO_QUALITY") or "240p").strip().lower()
 
 BANNED_USERS = filters.user()
