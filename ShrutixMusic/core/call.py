@@ -8,7 +8,7 @@ from pytgcalls import filters as pt_filters
 from pytgcalls.exceptions import (
     NoActiveGroupCall,
 )
-from pytgcalls.types import AudioQuality, ChatUpdate, GroupCallConfig, MediaStream, StreamEnded, VideoQuality
+from pytgcalls.types import AudioQuality, ChatUpdate, GroupCallConfig, MediaStream, StreamEnded, VideoParameters, VideoQuality
 
 import config
 from ShrutixMusic import LOGGER, YouTube, nand, userbot
@@ -63,6 +63,10 @@ async def _clear_(chat_id):
 
 
 
+_VC_240P = VideoParameters(width=426, height=240, frame_rate=24, adjust_by_height=False)
+_VC_240P_ECO = VideoParameters(width=426, height=240, frame_rate=20, adjust_by_height=False)
+
+
 class Call(PyTgCalls):
     def __init__(self):
         # Reuse the already-initialized Userbot Pyrogram clients so only ONE MTProto
@@ -95,7 +99,7 @@ class Call(PyTgCalls):
         self._chat_locks = {}
 
     def _adaptive_qualities(self, video: bool = False):
-        """Lower video/audio bitrate automatically under high concurrent VC, CPU, or 1GB RAM pressure."""
+        """Force vplay VC video to 240p and lower audio bitrate under high CPU/RAM/chat load."""
         cpu_pct = 0.0
         mem_pct = 0.0
         try:
@@ -110,10 +114,10 @@ class Call(PyTgCalls):
             if q and str((q[0] or {}).get("streamtype") or "").lower() == "video"
         )
         if active_chats >= 10 or active_videos >= 4 or cpu_pct >= 80.0 or mem_pct >= 80.0:
-            return AudioQuality.LOW, (VideoQuality.SD_360p if video else None)
+            return AudioQuality.LOW, (_VC_240P_ECO if video else None)
         if active_chats >= 4 or active_videos >= 2 or cpu_pct >= 60.0 or mem_pct >= 70.0:
-            return AudioQuality.MEDIUM, (VideoQuality.SD_360p if video else None)
-        return AudioQuality.HIGH, (VideoQuality.SD_480p if video else None)
+            return AudioQuality.MEDIUM, (_VC_240P_ECO if video else None)
+        return AudioQuality.HIGH, (_VC_240P if video else None)
 
     def chat_lock(self, chat_id: int):
         lock = self._chat_locks.get(chat_id)
@@ -298,12 +302,14 @@ class Call(PyTgCalls):
         dur = int(dur)
         played, con_seconds = speed_converter(playing[0]["played"], speed)
         duration = seconds_to_min(dur)
+        is_vid = playing[0]["streamtype"] == "video"
+        aq, vq = self._adaptive_qualities(is_vid)
         stream = (
-            MediaStream(out, audio_parameters=AudioQuality.HIGH, video_parameters=VideoQuality.SD_480p, ffmpeg_parameters=f"-ss {played} -to {duration}")
-            if playing[0]["streamtype"] == "video"
+            MediaStream(out, audio_parameters=aq, video_parameters=vq, ffmpeg_parameters=f"-ss {played} -to {duration}")
+            if is_vid
             else MediaStream(
                 out,
-                audio_parameters=AudioQuality.HIGH,
+                audio_parameters=aq,
                 video_flags=MediaStream.Flags.IGNORE,
                 ffmpeg_parameters=f"-ss {played} -to {duration}",
             )
@@ -354,12 +360,14 @@ class Call(PyTgCalls):
 
     async def seek_stream(self, chat_id, file_path, to_seek, duration, mode):
         assistant = await group_assistant(self, chat_id)
+        is_vid = mode == "video"
+        aq, vq = self._adaptive_qualities(is_vid)
         stream = (
-            MediaStream(file_path, audio_parameters=AudioQuality.HIGH, video_parameters=VideoQuality.SD_480p, ffmpeg_parameters=f"-ss {to_seek} -to {duration}")
-            if mode == "video"
+            MediaStream(file_path, audio_parameters=aq, video_parameters=vq, ffmpeg_parameters=f"-ss {to_seek} -to {duration}")
+            if is_vid
             else MediaStream(
                 file_path,
-                audio_parameters=AudioQuality.HIGH,
+                audio_parameters=aq,
                 video_flags=MediaStream.Flags.IGNORE,
                 ffmpeg_parameters=f"-ss {to_seek} -to {duration}",
             )
@@ -370,7 +378,7 @@ class Call(PyTgCalls):
         assistant = await group_assistant(self, config.LOGGER_ID)
         await assistant.play(
             config.LOGGER_ID,
-            MediaStream(link, video_parameters=VideoQuality.SD_480p),
+            MediaStream(link, video_parameters=_VC_240P),
             config=GroupCallConfig(auto_start=False),
         )
         await asyncio.sleep(0.2)
@@ -532,10 +540,11 @@ class Call(PyTgCalls):
                 db[chat_id][0]["mystic"] = run
                 db[chat_id][0]["markup"] = "stream"
             elif "index_" in queued:
+                aq, vq = self._adaptive_qualities(bool(video))
                 stream = (
-                    MediaStream(videoid, audio_parameters=AudioQuality.HIGH, video_parameters=VideoQuality.SD_480p)
+                    MediaStream(videoid, audio_parameters=aq, video_parameters=vq)
                     if str(streamtype) == "video"
-                    else MediaStream(videoid, audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
+                    else MediaStream(videoid, audio_parameters=aq, video_flags=MediaStream.Flags.IGNORE)
                 )
                 try:
                     await self._play(client, chat_id, stream)
@@ -554,10 +563,11 @@ class Call(PyTgCalls):
                 db[chat_id][0]["mystic"] = run
                 db[chat_id][0]["markup"] = "tg"
             else:
+                aq, vq = self._adaptive_qualities(bool(video))
                 if video:
-                    stream = MediaStream(queued, audio_parameters=AudioQuality.HIGH, video_parameters=VideoQuality.SD_480p)
+                    stream = MediaStream(queued, audio_parameters=aq, video_parameters=vq)
                 else:
-                    stream = MediaStream(queued, audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
+                    stream = MediaStream(queued, audio_parameters=aq, video_flags=MediaStream.Flags.IGNORE)
                 try:
                     await self._play(client, chat_id, stream)
                 except:

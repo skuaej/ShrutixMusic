@@ -17,12 +17,52 @@ try:
 except Exception:
     remember_failure = None
 
+# =============================================================================
+# API CONFIGURATION — Swap APIs cleanly by editing these values or setting env:
+# - Works with key-free Render APIs (API_KEY="") AND key/token APIs (e.g. Shruti).
+# - Supports JSON token (/download -> /stream), JSON direct URL, or raw media.
+# =============================================================================
 API_URL = (
     os.environ.get("API_URL")
     or os.environ.get("SHRUTI_API_URL")
     or "https://apis-vgdq.onrender.com"
 ).rstrip("/")
-API_KEY = os.environ.get("API_KEY", "")  # Optional compatibility export; Render API requires no key
+API_KEY = (
+    os.environ.get("API_KEY")
+    or os.environ.get("SHRUTI_API_KEY")
+    or ""
+).strip()
+VC_VIDEO_QUALITY = (os.environ.get("VC_VIDEO_QUALITY") or "240p").strip()
+
+
+def _api_headers() -> dict:
+    """Attach optional API key headers only when API_KEY is configured."""
+    return {"X-API-Key": API_KEY} if API_KEY else {}
+
+
+def _with_api_key(params: dict) -> dict:
+    """Attach api_key query param only when API_KEY is configured."""
+    out = dict(params or {})
+    if API_KEY and "api_key" not in out:
+        out["api_key"] = API_KEY
+    return out
+
+
+def _extract_direct_url(data: dict) -> Union[str, None]:
+    """Support third-party JSON APIs returning direct link/url/stream_url/download_url."""
+    if not isinstance(data, dict):
+        return None
+    for key in ("stream_url", "download_url", "audio_url", "video_url", "link", "url", "direct_url"):
+        val = data.get(key)
+        if isinstance(val, str) and val.startswith(("http://", "https://")):
+            return val
+    for nested_key in ("result", "data"):
+        nested = data.get(nested_key)
+        if isinstance(nested, dict):
+            found = _extract_direct_url(nested)
+            if found:
+                return found
+    return None
 
 DOWNLOAD_DIR = "downloads"
 RETRYABLE_HTTP_STATUS = (408, 425, 429, 500, 502, 503, 504)
@@ -252,11 +292,14 @@ async def _get_json_with_wakeup(
         if asyncio.get_running_loop().time() >= deadline:
             break
         try:
-            async with session.get(url, params=params, timeout=per_req) as resp:
+            async with session.get(url, params=_with_api_key(params), headers=_api_headers(), timeout=per_req) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if resp.status == 200 and "json" in ctype:
                     data = await resp.json(content_type=None)
                     return data if isinstance(data, dict) else {}
+                if resp.status == 200 and any(t in ctype for t in ("audio/", "video/", "octet-stream")):
+                    # Some external APIs (e.g. Shruti-style endpoints) return direct media bytes from /download.
+                    return {"_direct_endpoint": str(resp.url), "status": "success"}
                 body_preview = (await resp.text())[:160].replace("\n", " ")
                 last_err = f"HTTP {resp.status} ({ctype}): {body_preview}"
                 # Render waking interstitial serves 200 text/html or 502/503/504 temporarily.
@@ -346,11 +389,11 @@ def _find_cached_media(video_id: str, kind: str) -> Union[str, None]:
 def _build_download_params(video_id: str, kind: str, wait: bool = False, wait_timeout: int = 15) -> dict:
     params = {"url": video_id, "type": kind}
     if kind == "video":
-        params["format_id"] = "360p" if _SERVER_LOAD_LEVEL == "high" else "480p"
+        params["format_id"] = VC_VIDEO_QUALITY or "240p"
     if wait:
         params["wait"] = "1"
         params["wait_timeout"] = str(wait_timeout)
-    return params
+    return _with_api_key(params)
 
 
 async def _live_url_impl(video_id: str, kind: str, timeout: int = 75) -> Union[str, None]:
@@ -380,11 +423,21 @@ async def _live_url_impl(video_id: str, kind: str, timeout: int = 75) -> Union[s
         load_info = (dl_data or {}).get("load") or {}
         if load_info.get("level"):
             _SERVER_LOAD_LEVEL = load_info["level"]
+
+        # 1) External API direct media URL / direct /download binary stream
+        direct_url = (dl_data or {}).get("_direct_endpoint") or _extract_direct_url(dl_data)
+        if direct_url:
+            _LIVE_URL_CACHE[cache_key] = (asyncio.get_running_loop().time(), direct_url)
+            _prune_ram_caches()
+            return direct_url
+
+        # 2) Render token API (/download -> /stream/{video_id}?type=...&token=...)
         token = (dl_data or {}).get("token")
         if not token:
             return None
 
-        stream_url = f"{API_URL}/stream/{video_id}?type={kind}&token={token}"
+        key_q = f"&api_key={API_KEY}" if API_KEY else ""
+        stream_url = f"{API_URL}/stream/{video_id}?type={kind}&token={token}{key_q}"
         if dl_data.get("ready"):
             _LIVE_URL_CACHE[cache_key] = (asyncio.get_running_loop().time(), stream_url)
             _prune_ram_caches()
@@ -460,21 +513,26 @@ async def _download_media_impl(video_id: str, kind: str, timeout: int) -> str:
             if load_info.get("level"):
                 _SERVER_LOAD_LEVEL = load_info["level"]
 
+        direct_url = (dl_data or {}).get("_direct_endpoint") or _extract_direct_url(dl_data)
         token = (dl_data or {}).get("token")
-        if not token:
-            reason = f"Missing download token: {dl_data}"
+        if direct_url:
+            stream_url = direct_url
+            stream_params = {}
+        elif token:
+            stream_url = f"{API_URL}/stream/{video_id}"
+            stream_params = _with_api_key({"type": kind, "token": token})
+        else:
+            reason = f"Missing download token/url: {dl_data}"
             _record_failure(video_id, "download", kind, reason, request=f"GET {API_URL}/download")
             print(f"[Youtube] {reason} ({video_id})", flush=True)
             return None
-
-        stream_url = f"{API_URL}/stream/{video_id}"
-        stream_params = {"type": kind, "token": token}
 
         for attempt in range(6):
             try:
                 async with session.get(
                     stream_url,
-                    params=stream_params,
+                    params=stream_params or None,
+                    headers=_api_headers(),
                     timeout=aiohttp.ClientTimeout(total=timeout),
                 ) as resp:
                     if resp.status == 503 and attempt < 5:
