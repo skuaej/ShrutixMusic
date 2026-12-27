@@ -155,19 +155,23 @@ async def _stream(
         await Shruti.force_stop_stream(chat_id)
     if streamtype == "playlist":
         msg = f"{_['play_19']}\n\n"
+        limit = max(1, int(getattr(config, "PLAYLIST_FETCH_LIMIT", 6) or 6))
+        added = 0
         count = 0
+        position = 0
         for search in result:
-            if int(count) == config.PLAYLIST_FETCH_LIMIT:
-                continue
+            if added >= limit:
+                break
             try:
+                is_url = str(search).startswith(("http://", "https://"))
                 (
                     title,
                     duration_min,
                     duration_sec,
                     thumbnail,
                     vidid,
-                ) = await YouTube.details(search, False if spotify else True)
-            except:
+                ) = await YouTube.details(search, False if (spotify or is_url) else True)
+            except Exception:
                 continue
             if str(duration_min) == "None":
                 continue
@@ -187,6 +191,7 @@ async def _stream(
                 )
                 position = len(db.get(chat_id)) - 1
                 count += 1
+                added += 1
                 if count <= 2:
                     _start_queue_bg_download(vidid, bool(video))
                 msg += f"{count}. {title[:70]}\n"
@@ -216,6 +221,7 @@ async def _stream(
                     "video" if video else "audio",
                     forceplay=forceplay,
                 )
+                added += 1
                 img = await thumb_task
                 run = await send_now_playing_rich(
                     nand,
@@ -233,22 +239,40 @@ async def _stream(
                 db[chat_id][0]["mystic"] = run
                 db[chat_id][0]["markup"] = "stream"
         if count == 0:
+            if added == 0 and mystic is not None:
+                try:
+                    await mystic.edit_text(_["play_3"])
+                except Exception:
+                    pass
             return
         else:
+            if mystic is not None:
+                try:
+                    await mystic.delete()
+                except Exception:
+                    pass
             link = await ShrutiBin(msg)
             lines = msg.count("\n")
             if lines >= 17:
                 car = os.linesep.join(msg.split(os.linesep)[:17])
             else:
                 car = msg
-            carbon = await Carbon.generate(car, randint(100, 10000000))
             upl = close_markup(_)
-            return await nand.send_photo(
-                original_chat_id,
-                photo=carbon,
-                caption=_["play_21"].format(position, link),
-                reply_markup=upl,
-            )
+            try:
+                carbon = await Carbon.generate(car, randint(100, 10000000))
+                return await nand.send_photo(
+                    original_chat_id,
+                    photo=carbon,
+                    caption=_["play_21"].format(position, link),
+                    reply_markup=upl,
+                )
+            except Exception:
+                return await nand.send_message(
+                    original_chat_id,
+                    _["play_21"].format(position, link),
+                    reply_markup=upl,
+                    disable_web_page_preview=True,
+                )
     elif streamtype == "youtube":
         link = result["link"]
         vidid = result["vidid"]
