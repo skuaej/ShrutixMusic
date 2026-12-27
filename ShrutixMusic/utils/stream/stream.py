@@ -26,6 +26,47 @@ from ShrutixMusic.utils.stream.queue import put_queue, put_queue_index
 from ShrutixMusic.utils.thumbnails import get_thumb
 
 
+_QUEUE_BG_TASKS = {}
+
+
+def _start_queue_bg_download(vidid: str, video: bool = False):
+    """Download queued track in background after instant queue confirmation."""
+    if not vidid or len(str(vidid)) < 3:
+        return None
+    kind = "video" if video else "audio"
+    key = (str(vidid), kind)
+    existing = _QUEUE_BG_TASKS.get(key)
+    if existing and not existing.done():
+        return existing
+
+    async def _worker():
+        try:
+            await YouTube.download(
+                vidid,
+                None,
+                videoid=True,
+                video=True if video else None,
+                live=False,
+            )
+        except Exception:
+            pass
+
+    task = asyncio.ensure_future(_worker())
+    _QUEUE_BG_TASKS[key] = task
+
+    def _done(t, k=key):
+        if _QUEUE_BG_TASKS.get(k) is t:
+            _QUEUE_BG_TASKS.pop(k, None)
+        if not t.cancelled():
+            try:
+                t.exception()
+            except Exception:
+                pass
+
+    task.add_done_callback(_done)
+    return task
+
+
 async def _fetch(_, chat_id, vidid, mystic, video, live=True):
     status = True if video else None
     task = asyncio.ensure_future(
@@ -146,6 +187,8 @@ async def _stream(
                 )
                 position = len(db.get(chat_id)) - 1
                 count += 1
+                if count <= 2:
+                    _start_queue_bg_download(vidid, bool(video))
                 msg += f"{count}. {title[:70]}\n"
                 msg += f"{_['play_20']} {position}\n\n"
             else:
@@ -215,13 +258,34 @@ async def _stream(
         status = True if video else None
         already_active = await is_active_chat(chat_id)
         thumb_on = await is_thumb_enabled(original_chat_id)
-        thumb_task = (
-            None
-            if already_active or not thumb_on
-            else asyncio.ensure_future(get_thumb(vidid))
-        )
+        thumb_task = None
+        if already_active and not forceplay:
+            queued_immediately = False
+            async with Shruti.chat_lock(chat_id):
+                if await is_active_chat(chat_id):
+                    await put_queue(
+                        chat_id,
+                        original_chat_id,
+                        f"vid_{vidid}",
+                        title,
+                        duration_min,
+                        user_name,
+                        vidid,
+                        user_id,
+                        "video" if video else "audio",
+                    )
+                    await _announce_queue(
+                        _, chat_id, original_chat_id, mystic, title, duration_min, user_name
+                    )
+                    queued_immediately = True
+            if queued_immediately:
+                _start_queue_bg_download(vidid, bool(video))
+                return
+
+        if thumb_on:
+            thumb_task = asyncio.ensure_future(get_thumb(vidid))
         file_path, direct = await _fetch(
-            _, chat_id, vidid, mystic, video, live=not already_active
+            _, chat_id, vidid, mystic, video, live=True
         )
         async with Shruti.chat_lock(chat_id):
             if await is_active_chat(chat_id):

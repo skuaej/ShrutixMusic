@@ -102,12 +102,18 @@ def protected_paths():
 
         for entry in list(autoclean):
             keep.add(os.path.abspath(str(entry)))
+        dl_dir = os.path.abspath("downloads")
         for queue in list(getattr(misc, "db", {}).values()):
             for item in list(queue or []):
                 for key in ("file", "speed_path"):
                     value = item.get(key)
                     if value:
                         keep.add(os.path.abspath(str(value)))
+                vid = str(item.get("vidid") or "").strip()
+                if vid and os.path.isdir(dl_dir):
+                    for fn in os.listdir(dl_dir):
+                        if fn.startswith(vid + ".") or fn.startswith(vid + "_"):
+                            keep.add(os.path.abspath(os.path.join(dl_dir, fn)))
     except Exception as exc:
         LOGGER(__name__).warning("Could not read active queues: %s", exc)
     return keep
