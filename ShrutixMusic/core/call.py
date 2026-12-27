@@ -109,9 +109,9 @@ class Call(PyTgCalls):
             1 for q in db.values()
             if q and str((q[0] or {}).get("streamtype") or "").lower() == "video"
         )
-        if active_chats >= 8 or active_videos >= 4 or cpu_pct >= 82.0 or mem_pct >= 82.0:
+        if active_chats >= 10 or active_videos >= 4 or cpu_pct >= 80.0 or mem_pct >= 80.0:
             return AudioQuality.LOW, (VideoQuality.SD_360p if video else None)
-        if active_chats >= 3 or active_videos >= 2 or cpu_pct >= 65.0 or mem_pct >= 72.0:
+        if active_chats >= 4 or active_videos >= 2 or cpu_pct >= 60.0 or mem_pct >= 70.0:
             return AudioQuality.MEDIUM, (VideoQuality.SD_360p if video else None)
         return AudioQuality.HIGH, (VideoQuality.SD_480p if video else None)
 

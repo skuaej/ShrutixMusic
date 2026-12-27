@@ -49,7 +49,7 @@ def _prune_ram_caches():
         now = asyncio.get_running_loop().time()
     except Exception:
         return
-    for cache, ttl, cap in ((_LIVE_URL_CACHE, _LIVE_URL_TTL, 250), (_SEARCH_CACHE, _SEARCH_CACHE_TTL, 250)):
+    for cache, ttl, cap in ((_LIVE_URL_CACHE, _LIVE_URL_TTL, 500), (_SEARCH_CACHE, _SEARCH_CACHE_TTL, 500)):
         for k in [k for k, (ts, _) in list(cache.items()) if now - ts >= ttl]:
             cache.pop(k, None)
         while len(cache) > cap:
@@ -108,7 +108,7 @@ def _get_http_session() -> aiohttp.ClientSession:
         return sess
     for k in [k for k, s in _HTTP_SESSIONS.items() if s.closed]:
         _HTTP_SESSIONS.pop(k, None)
-    connector = aiohttp.TCPConnector(limit=64, limit_per_host=32, ttl_dns_cache=300, keepalive_timeout=60)
+    connector = aiohttp.TCPConnector(limit=128, limit_per_host=64, ttl_dns_cache=300, keepalive_timeout=60)
     sess = aiohttp.ClientSession(connector=connector)
     _HTTP_SESSIONS[key] = sess
     _ensure_keepalive_task()
@@ -367,7 +367,7 @@ async def _live_url_impl(video_id: str, kind: str, timeout: int = 75) -> Union[s
             return saved_url
         _LIVE_URL_CACHE.pop(cache_key, None)
 
-    async with _loop_sem(_DOWNLOAD_SEMS, 16):
+    async with _loop_sem(_DOWNLOAD_SEMS, 32):
         session = _get_http_session()
         dl_params = _build_download_params(video_id, kind, wait=True, wait_timeout=16)
         dl_data = await _get_json_with_wakeup(
@@ -683,7 +683,7 @@ class YouTubeAPI:
         async def _run():
             global _VIDEOS_SEARCH_FAIL_UNTIL
             items = []
-            async with _loop_sem(_SEARCH_SEMS, 16):
+            async with _loop_sem(_SEARCH_SEMS, 32):
                 # Skip slow local VideosSearch when it recently timed out; use Render /search directly.
                 if VideosSearch is not None and asyncio.get_running_loop().time() >= _VIDEOS_SEARCH_FAIL_UNTIL:
                     try:
