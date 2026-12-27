@@ -8,7 +8,11 @@ from pytgcalls import filters as pt_filters
 from pytgcalls.exceptions import (
     NoActiveGroupCall,
 )
-from pytgcalls.types import AudioQuality, ChatUpdate, GroupCallConfig, MediaStream, StreamEnded, VideoParameters, VideoQuality
+from pytgcalls.types import AudioQuality, ChatUpdate, GroupCallConfig, MediaStream, StreamEnded, VideoQuality
+try:
+    from pytgcalls.types.raw import VideoParameters
+except ImportError:
+    VideoParameters = None
 
 import config
 from ShrutixMusic import LOGGER, YouTube, nand, userbot
@@ -63,8 +67,16 @@ async def _clear_(chat_id):
 
 
 
-_VC_240P = VideoParameters(width=426, height=240, frame_rate=24, adjust_by_height=False)
-_VC_240P_ECO = VideoParameters(width=426, height=240, frame_rate=20, adjust_by_height=False)
+_VC_240P = (
+    VideoParameters(width=426, height=240, frame_rate=24, adjust_by_height=False)
+    if VideoParameters is not None
+    else VideoQuality.SD_360p
+)
+_VC_240P_ECO = (
+    VideoParameters(width=426, height=240, frame_rate=20, adjust_by_height=False)
+    if VideoParameters is not None
+    else VideoQuality.SD_360p
+)
 
 
 def _vc_audio_preset(level: str = None):
