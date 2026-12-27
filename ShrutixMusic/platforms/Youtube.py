@@ -650,6 +650,12 @@ class YouTubeAPI:
         except Exception:
             return None
 
+    async def local(self, vidid: str, video: bool = False):
+        link = self.base + vidid if not str(vidid).startswith("http") else vidid
+        if video:
+            return await download_video(link)
+        return await download_song(link)
+
     async def download(
         self,
         link: str,
