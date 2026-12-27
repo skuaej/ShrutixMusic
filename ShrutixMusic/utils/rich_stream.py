@@ -86,24 +86,55 @@ def _html_caption_to_blocks(caption_html):
     ]
 
 
+def _safe_seconds(value):
+    if not value or str(value).strip() in ("-", "None"):
+        return 0
+    try:
+        return time_to_seconds(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _safe_played_str(played_seconds):
+    try:
+        secs = max(0, int(played_seconds or 0))
+    except (TypeError, ValueError):
+        secs = 0
+    if secs <= 0:
+        return "00:00"
+    formatted = seconds_to_min(secs)
+    return "00:00" if not formatted or formatted == "-" else formatted
+
+
 def _progress_line(played, dur):
-    played_sec = time_to_seconds(played)
-    duration_sec = time_to_seconds(dur)
+    played_sec = _safe_seconds(played)
+    duration_sec = _safe_seconds(dur)
     percentage = (played_sec / duration_sec) * 100 if duration_sec else 0
     bar_length = 12
     position = min(max(math.floor(percentage / 100 * bar_length), 0), bar_length)
     bar = f"{'━' * position}●{'─' * (bar_length - position)}"
-    return f"{played}  {bar}  {dur}"
+    played_label = "00:00" if not played or played == "-" else played
+    return f"{played_label}  {bar}  {dur}"
 
 
-def _progress_row(played, dur, style):
+def _progress_row(played, dur, style, chat_id):
     return types.InputRichBlockButtons(
         buttons=[
+            types.RichMessageButton(
+                text="-",
+                style=style,
+                callback_data=f"ADMIN SeekBack|{chat_id}",
+            ),
             types.RichMessageButton(
                 text=_progress_line(played, dur),
                 style=style,
                 callback_data="GetTimer",
-            )
+            ),
+            types.RichMessageButton(
+                text="+",
+                style=style,
+                callback_data=f"ADMIN SeekFwd|{chat_id}",
+            ),
         ],
         align="center",
     )
@@ -355,8 +386,9 @@ def build_now_playing_blocks(
     blocks = [types.InputRichBlockPhoto(photo=types.InputMediaPhoto(photo))] if photo else []
     blocks += _compact_now_playing_blocks(_, caption_html, chat_id)
     styles = _playback_styles()
-    if played and dur:
-        blocks.append(_progress_row(played, dur, styles[4]))
+    if dur and _safe_seconds(dur) > 0:
+        played_label = played if (played and played != "-") else "00:00"
+        blocks.append(_progress_row(played_label, dur, styles[4], chat_id))
     blocks += _control_rows(_, chat_id, playing, styles[:4], autoplay_on, styles[5])
     return blocks
 
@@ -461,9 +493,16 @@ async def send_now_playing_rich(
     autoplay_on = await is_autoplay(chat_id)
     if not await is_thumb_enabled(target_chat_id):
         photo = None
+    info = db.get(chat_id)
+    dur = info[0].get("dur") if info else None
+    played = (
+        _safe_played_str(info[0].get("played", 0))
+        if (info and dur and _safe_seconds(dur) > 0)
+        else None
+    )
     msg = await _with_layout_fallback(
         lambda: build_now_playing_blocks(
-            _, photo, caption_html, chat_id, autoplay_on=autoplay_on
+            _, photo, caption_html, chat_id, played=played, dur=dur, autoplay_on=autoplay_on
         ),
         lambda blocks: _deliver(client, target_chat_id, blocks, replace),
     )
@@ -543,8 +582,8 @@ async def set_now_playing_state(chat_id, playing):
     caption_html = info[0].get("np_caption")
     if not mystic or not caption_html:
         return None
-    played = seconds_to_min(info[0].get("played", 0)) or None
     dur = info[0].get("dur")
+    played = _safe_played_str(info[0].get("played", 0)) if (dur and _safe_seconds(dur) > 0) else None
     _ = await _lang(chat_id)
     autoplay_on = await is_autoplay(chat_id)
     try:

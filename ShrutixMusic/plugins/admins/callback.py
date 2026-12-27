@@ -1,10 +1,12 @@
 import asyncio
 
 from pyrogram import filters
+from pyrogram.enums import ChatMemberStatus
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from ShrutixMusic import YouTube, nand
 from ShrutixMusic.core.call import Shruti
+from ShrutixMusic.core.mediacheck import is_remote
 from ShrutixMusic.misc import SUDOERS, db
 from ShrutixMusic.utils.database import (
     autoplay_off,
@@ -44,6 +46,22 @@ from config import (
 
 checker = {}
 upvoters = {}
+SEEK_STEP_SECONDS = 10
+
+
+async def _is_group_admin(chat_id: int, user_id: int) -> bool:
+    """Return True only for SUDOERS or actual Telegram group admins."""
+    if user_id in SUDOERS:
+        return True
+    try:
+        member = await nand.get_chat_member(chat_id, user_id)
+        return member.status in (
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.OWNER,
+        )
+    except Exception:
+        admins = adminlist.get(chat_id) or []
+        return user_id in admins
 
 
 @nand.on_callback_query(filters.regex("ADMIN") & ~BANNED_USERS)
@@ -61,6 +79,75 @@ async def del_back_playlist(client, CallbackQuery, _):
     if not await is_active_chat(chat_id):
         return await CallbackQuery.answer(_["general_5"], show_alert=True)
     mention = CallbackQuery.from_user.mention
+    if command in ("SeekBack", "SeekFwd"):
+        if not await _is_group_admin(
+            CallbackQuery.message.chat.id, CallbackQuery.from_user.id
+        ):
+            return await CallbackQuery.answer(
+                "» ᴏɴʟʏ ᴀᴅᴍɪɴs ᴄᴀɴ ᴄᴏɴᴛʀᴏʟ ғᴏʀᴡᴀʀᴅ / ʙᴀᴄᴋᴡᴀʀᴅ.",
+                show_alert=True,
+            )
+        playing = db.get(chat_id)
+        if not playing:
+            return await CallbackQuery.answer(_["queue_2"], show_alert=True)
+        duration_seconds = int(playing[0].get("seconds") or 0)
+        if duration_seconds == 0:
+            return await CallbackQuery.answer(_["admin_22"], show_alert=True)
+        duration_played = int(playing[0].get("played") or 0)
+        duration = playing[0]["dur"]
+        if command == "SeekBack":
+            if duration_played <= 1:
+                return await CallbackQuery.answer(
+                    "Already at the start of the track.", show_alert=True
+                )
+            to_seek = max(0, duration_played - SEEK_STEP_SECONDS)
+        else:
+            if (duration_seconds - duration_played) <= SEEK_STEP_SECONDS:
+                return await CallbackQuery.answer(
+                    "Already near the end of the track.", show_alert=True
+                )
+            to_seek = min(duration_seconds - 5, duration_played + SEEK_STEP_SECONDS)
+        file_path = playing[0]["file"]
+        if "vid_" in str(file_path) or is_remote(file_path):
+            file_path = await YouTube.local(
+                playing[0]["vidid"], str(playing[0]["streamtype"]) == "video"
+            )
+            if not file_path:
+                return await CallbackQuery.answer(_["admin_22"], show_alert=True)
+        speed_path = playing[0].get("speed_path")
+        if speed_path:
+            file_path = speed_path
+        if "index_" in str(file_path):
+            file_path = playing[0]["vidid"]
+        seek_pos = "00:00" if to_seek <= 0 else seconds_to_min(to_seek)
+        if seek_pos == "-":
+            seek_pos = "00:00"
+        try:
+            await Shruti.seek_stream(
+                chat_id,
+                file_path,
+                seek_pos,
+                duration,
+                playing[0]["streamtype"],
+            )
+        except Exception:
+            return await CallbackQuery.answer(_["admin_26"], show_alert=True)
+        db[chat_id][0]["played"] = to_seek
+        await music_on(chat_id)
+        label = (
+            f"⏪ -{SEEK_STEP_SECONDS}s · {seek_pos}"
+            if command == "SeekBack"
+            else f"⏩ +{SEEK_STEP_SECONDS}s · {seek_pos}"
+        )
+        await CallbackQuery.answer(label, show_alert=False)
+        try:
+            await update_now_playing_progress(
+                playing[0].get("mystic"), chat_id, seek_pos, duration, True
+            )
+        except Exception:
+            pass
+        return
+
     if command == "UpVote":
         if chat_id not in votemode:
             votemode[chat_id] = {}
@@ -397,10 +484,14 @@ async def markup_timer():
                 except:
                     pass
                 try:
+                    played_sec = int(playing[0].get("played") or 0)
+                    played_txt = "00:00" if played_sec <= 0 else seconds_to_min(played_sec)
+                    if played_txt == "-":
+                        played_txt = "00:00"
                     await update_now_playing_progress(
                         mystic,
                         chat_id,
-                        seconds_to_min(playing[0]["played"]),
+                        played_txt,
                         playing[0]["dur"],
                     )
                 except:

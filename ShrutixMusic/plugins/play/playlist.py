@@ -246,12 +246,24 @@ def _usage_text(limit: int) -> str:
         f"• <code>/playlist song one , song two , https://youtu.be/...</code>\n"
         f"• Reply to a <code>.txt</code> playlist file with <code>/playlist</code>\n"
         f"• <code>/playlist &lt;YouTube or Spotify playlist link&gt;</code>\n\n"
-        f"Use <code>/vplaylist</code> for video. Current limit: <b>{limit}</b> songs."
+        f"Use <code>/vplaylist</code> for video · Stream <code>-</code> / <code>+</code> seek buttons are admin-only.\n"
+        f"Current limit: <b>{limit}</b> songs."
     )
 
 
 @nand.on_message(
-    filters.command(["playlist", "vplaylist", "cplaylist", "cvplaylist"])
+    filters.command(
+        [
+            "playlist",
+            "vplaylist",
+            "cplaylist",
+            "cvplaylist",
+            "plalist",
+            "vplalist",
+            "cplalist",
+            "cvplalist",
+        ]
+    )
     & filters.group
     & ~BANNED_USERS
 )

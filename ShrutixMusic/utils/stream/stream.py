@@ -1,4 +1,5 @@
 import asyncio
+import html
 import os
 from random import randint
 from typing import Union
@@ -258,18 +259,20 @@ async def _stream(
             else:
                 car = msg
             upl = close_markup(_)
+            requester_mention = f'<a href="tg://user?id={user_id}">{html.escape(str(user_name))}</a>'
+            queue_caption = f"{_['play_21'].format(position, link)}\n<b>👤 Rᴇǫᴜᴇsᴛᴇᴅ Bʏ :</b> {requester_mention}"
             try:
                 carbon = await Carbon.generate(car, randint(100, 10000000))
                 return await nand.send_photo(
                     original_chat_id,
                     photo=carbon,
-                    caption=_["play_21"].format(position, link),
+                    caption=queue_caption,
                     reply_markup=upl,
                 )
             except Exception:
                 return await nand.send_message(
                     original_chat_id,
-                    _["play_21"].format(position, link),
+                    queue_caption,
                     reply_markup=upl,
                     disable_web_page_preview=True,
                 )
