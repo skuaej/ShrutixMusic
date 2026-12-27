@@ -1,8 +1,10 @@
 from pyrogram import filters
 
 from ShrutixMusic import YouTube, nand
+from ShrutixMusic.core.error_logger import report_play_error
 from ShrutixMusic.utils.channelplay import get_channeplayCB
 from ShrutixMusic.utils.decorators.language import languageCB
+from ShrutixMusic.utils.formatters import searching_text
 from ShrutixMusic.utils.stream.stream import stream
 from config import BANNED_USERS
 
@@ -29,9 +31,7 @@ async def play_live_stream(client, CallbackQuery, _):
         await CallbackQuery.answer()
     except:
         pass
-    mystic = await CallbackQuery.message.reply_text(
-        _["play_2"].format(channel) if channel else _["play_1"]
-    )
+    mystic = await CallbackQuery.message.reply_text(searching_text(_, channel))
     try:
         details, track_id = await YouTube.track(vidid, True)
     except:
@@ -53,6 +53,8 @@ async def play_live_stream(client, CallbackQuery, _):
             )
         except Exception as e:
             ex_type = type(e).__name__
+            if ex_type != "AssistantErr":
+                await report_play_error("Live stream failed", mystic, e)
             err = e if ex_type == "AssistantErr" else _["general_2"].format(f"{ex_type}: {e}")
             return await mystic.edit_text(err)
     else:

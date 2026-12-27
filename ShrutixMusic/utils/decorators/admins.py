@@ -29,11 +29,6 @@ def AdminRightsCheck(mystic):
                 )
 
         try:
-            await message.delete()
-        except:
-            pass
-
-        try:
             language = await get_lang(message.chat.id)
             _ = get_string(language)
         except:
@@ -116,19 +111,12 @@ def AdminRightsCheck(mystic):
 
 
 def AdminRightsCheckAnyTime(mystic):
-    """Same as AdminRightsCheck but does not require an active stream in the chat."""
-
     async def wrapper(client, message):
         if await is_maintenance() is False:
             if message.from_user.id not in SUDOERS:
                 return await message.reply_text(
                     text=f"{nand.mention} ɪs ᴜɴᴅᴇʀ ᴍᴀɪɴᴛᴇɴᴀɴᴄᴇ, ᴠɪsɪᴛ <a href={SUPPORT_CHAT}>sᴜᴘᴘᴏʀᴛ ᴄʜᴀᴛ</a> ғᴏʀ ᴋɴᴏᴡɪɴɢ ᴛʜᴇ ʀᴇᴀsᴏɴ.",
                 )
-
-        try:
-            await message.delete()
-        except:
-            pass
 
         try:
             language = await get_lang(message.chat.id)
@@ -179,11 +167,6 @@ def AdminActual(mystic):
                 return await message.reply_text(
                     text=f"{nand.mention} ɪs ᴜɴᴅᴇʀ ᴍᴀɪɴᴛᴇɴᴀɴᴄᴇ, ᴠɪsɪᴛ <a href={SUPPORT_CHAT}>sᴜᴘᴘᴏʀᴛ ᴄʜᴀᴛ</a> ғᴏʀ ᴋɴᴏᴡɪɴɢ ᴛʜᴇ ʀᴇᴀsᴏɴ.",
                 )
-
-        try:
-            await message.delete()
-        except:
-            pass
 
         try:
             language = await get_lang(message.chat.id)

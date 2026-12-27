@@ -1,6 +1,5 @@
 import asyncio
 import os
-import wave
 from datetime import datetime, timedelta
 from typing import Union
 
@@ -14,6 +13,13 @@ from pytgcalls.types import AudioQuality, ChatUpdate, GroupCallConfig, MediaStre
 
 import config
 from ShrutixMusic import LOGGER, YouTube, nand
+from ShrutixMusic.core.error_logger import format_report, pop_failure, send_log
+from ShrutixMusic.core.mediacheck import (
+    PROBE_REAP_AGE,
+    reap_stale_probes,
+    validate_local_media,
+)
+from ShrutixMusic.core.storage import discard_file
 from ShrutixMusic.misc import db
 from ShrutixMusic.utils.database import (
     add_active_chat,
@@ -40,62 +46,22 @@ from strings import get_string
 
 autoend = {}
 counter = {}
+PLAY_ATTEMPTS = 3
+SPEEDUP_TIMEOUT = 600
 
 
 async def _clear_(chat_id):
     current = db.get(chat_id) or []
     if current:
         await release_mystic(current[0].get("mystic"))
+    for item in list(current):
+        await auto_clean(item)
     db[chat_id] = []
     discard_prefetch(chat_id)
     await music_off(chat_id)
     await remove_active_video_chat(chat_id)
     await remove_active_chat(chat_id)
 
-
-PLACEHOLDER_SECONDS = 120
-
-_video_placeholder_lock = asyncio.Lock()
-
-
-def _silence_path():
-    path = os.path.abspath(os.path.join("cache", "silence.wav"))
-    if not os.path.isfile(path) or os.path.getsize(path) == 0:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with wave.open(path, "wb") as f:
-            f.setnchannels(1)
-            f.setsampwidth(1)
-            f.setframerate(8000)
-            f.writeframes(b"\x80" * 8000 * PLACEHOLDER_SECONDS)
-    return path
-
-
-async def _silence_video_path():
-    path = os.path.abspath(os.path.join("cache", "silence.mp4"))
-    if os.path.isfile(path) and os.path.getsize(path) > 0:
-        return path
-    async with _video_placeholder_lock:
-        if os.path.isfile(path) and os.path.getsize(path) > 0:
-            return path
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-y",
-            "-f", "lavfi", "-i", "color=c=black:s=320x180:r=15",
-            "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
-            "-t", str(PLACEHOLDER_SECONDS),
-            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-shortest", "-f", "mp4", tmp,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        await proc.communicate()
-        if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
-            if os.path.isfile(tmp):
-                os.remove(tmp)
-            raise RuntimeError("silent video placeholder generation failed")
-        os.replace(tmp, path)
-    return path
 
 
 class Call(PyTgCalls):
@@ -150,8 +116,6 @@ class Call(PyTgCalls):
             self.userbot5,
             cache_duration=100,
         )
-        self._prejoin_tasks = {}
-        self._prejoin_video = {}
         self._chat_locks = {}
 
     def chat_lock(self, chat_id: int):
@@ -161,60 +125,38 @@ class Call(PyTgCalls):
             self._chat_locks[chat_id] = lock
         return lock
 
+    async def _play(self, assistant, chat_id: int, stream, attempts: int = PLAY_ATTEMPTS):
+        for attempt in range(1, attempts + 1):
+            try:
+                return await assistant.play(
+                    chat_id,
+                    stream,
+                    config=GroupCallConfig(auto_start=False),
+                )
+            except asyncio.TimeoutError:
+                reap_stale_probes(PROBE_REAP_AGE)
+                if attempt == attempts:
+                    LOGGER(__name__).warning(
+                        "Media probe timed out for chat %s after %s attempts",
+                        chat_id,
+                        attempts,
+                    )
+                    raise
+                await asyncio.sleep(attempt * 2)
+
+    async def _prepare_source(self, source, _):
+        if await validate_local_media(source):
+            return
+        discard_file(source)
+        raise AssistantErr(_["play_14"])
+
     async def _assistant_join(self, assistant, chat_id: int, stream, _):
         try:
-            await assistant.play(
-                chat_id,
-                stream,
-                config=GroupCallConfig(auto_start=False),
-            )
+            await self._play(assistant, chat_id, stream)
         except NoActiveGroupCall:
             raise AssistantErr(_["call_8"])
-
-    async def _run_prejoin(self, chat_id: int, video: bool = False):
-        assistant = await group_assistant(self, chat_id)
-        _ = get_string(await get_lang(chat_id))
-        used_video = False
-        if video:
-            try:
-                video_path = await _silence_video_path()
-                stream = MediaStream(video_path, audio_parameters=AudioQuality.HIGH, video_parameters=VideoQuality.SD_480p)
-                used_video = True
-            except Exception:
-                stream = MediaStream(_silence_path(), audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
-        else:
-            stream = MediaStream(_silence_path(), audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
-        self._prejoin_video[chat_id] = used_video
-        await self._assistant_join(assistant, chat_id, stream, _)
-
-    async def prejoin_start(self, chat_id: int, video: bool = False) -> bool:
-        if chat_id in self._prejoin_tasks or await is_active_chat(chat_id):
-            return False
-        self._prejoin_tasks[chat_id] = asyncio.ensure_future(
-            self._run_prejoin(chat_id, video)
-        )
-        return True
-
-    async def await_prejoin(self, chat_id: int):
-        task = self._prejoin_tasks.get(chat_id)
-        if task is not None:
-            await asyncio.shield(task)
-
-    async def prejoin_settle(self, chat_id: int):
-        async with self.chat_lock(chat_id):
-            task = self._prejoin_tasks.pop(chat_id, None)
-            self._prejoin_video.pop(chat_id, None)
-            if task is None:
-                return
-            try:
-                await task
-            except Exception:
-                return
-            try:
-                assistant = await group_assistant(self, chat_id)
-                await assistant.leave_call(chat_id)
-            except Exception:
-                pass
+        except asyncio.TimeoutError:
+            raise AssistantErr(_["play_14"])
 
     async def pause_stream(self, chat_id: int):
         assistant = await group_assistant(self, chat_id)
@@ -280,21 +222,30 @@ class Call(PyTgCalls):
                     vs = 0.68
                 if str(speed) == str("2.0"):
                     vs = 0.5
-                proc = await asyncio.create_subprocess_shell(
-                    cmd=(
-                        "ffmpeg "
-                        "-i "
-                        f"{file_path} "
-                        "-filter:v "
-                        f"setpts={vs}*PTS "
-                        "-filter:a "
-                        f"atempo={speed} "
-                        f"{out}"
-                    ),
-                    stdin=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
+                proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg",
+                    "-y",
+                    "-nostdin",
+                    "-i",
+                    str(file_path),
+                    "-filter:v",
+                    f"setpts={vs}*PTS",
+                    "-filter:a",
+                    f"atempo={speed}",
+                    out,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
                 )
-                await proc.communicate()
+                try:
+                    await asyncio.wait_for(proc.communicate(), timeout=SPEEDUP_TIMEOUT)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    discard_file(out)
+                    raise AssistantErr("Speed change timed out.")
+                if proc.returncode != 0:
+                    discard_file(out)
+                    raise AssistantErr("Failed to change playback speed.")
             else:
                 pass
         else:
@@ -314,7 +265,7 @@ class Call(PyTgCalls):
             )
         )
         if str(db[chat_id][0]["file"]) == str(file_path):
-            await assistant.play(chat_id, stream, config=GroupCallConfig(auto_start=False))
+            await self._play(assistant, chat_id, stream)
         else:
             raise AssistantErr("Umm")
         if str(db[chat_id][0]["file"]) == str(file_path):
@@ -354,11 +305,7 @@ class Call(PyTgCalls):
             stream = MediaStream(link, audio_parameters=AudioQuality.HIGH, video_parameters=VideoQuality.SD_480p)
         else:
             stream = MediaStream(link, audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
-        await assistant.play(
-            chat_id,
-            stream,
-            config=GroupCallConfig(auto_start=False),
-        )
+        await self._play(assistant, chat_id, stream)
 
     async def seek_stream(self, chat_id, file_path, to_seek, duration, mode):
         assistant = await group_assistant(self, chat_id)
@@ -372,7 +319,7 @@ class Call(PyTgCalls):
                 ffmpeg_parameters=f"-ss {to_seek} -to {duration}",
             )
         )
-        await assistant.play(chat_id, stream, config=GroupCallConfig(auto_start=False))
+        await self._play(assistant, chat_id, stream)
 
     async def stream_call(self, link):
         assistant = await group_assistant(self, config.LOGGER_ID)
@@ -399,27 +346,8 @@ class Call(PyTgCalls):
             stream = MediaStream(link, audio_parameters=AudioQuality.HIGH, video_parameters=VideoQuality.SD_480p)
         else:
             stream = MediaStream(link, audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
-        joined = False
-        task = self._prejoin_tasks.pop(chat_id, None)
-        if task is not None:
-            await task
-            prejoin_was_video = self._prejoin_video.pop(chat_id, False)
-            if bool(video) == prejoin_was_video:
-                try:
-                    await assistant.play(chat_id, stream, config=GroupCallConfig(auto_start=False))
-                    joined = True
-                except Exception:
-                    try:
-                        await assistant.leave_call(chat_id)
-                    except Exception:
-                        pass
-            else:
-                try:
-                    await assistant.leave_call(chat_id)
-                except Exception:
-                    pass
-        if not joined:
-            await self._assistant_join(assistant, chat_id, stream, _)
+        await self._prepare_source(link, _)
+        await self._assistant_join(assistant, chat_id, stream, _)
         await add_active_chat(chat_id)
         await music_on(chat_id)
         if video:
@@ -483,7 +411,7 @@ class Call(PyTgCalls):
                 else:
                     stream = MediaStream(link, audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
                 try:
-                    await client.play(chat_id, stream, config=GroupCallConfig(auto_start=False))
+                    await self._play(client, chat_id, stream)
                 except Exception:
                     return await nand.send_message(
                         original_chat_id,
@@ -513,14 +441,27 @@ class Call(PyTgCalls):
                         videoid=True,
                         video=True if str(streamtype) == "video" else False,
                     )
-                except:
+                except Exception as e:
+                    fields = pop_failure(str(videoid)) or {"video_id": videoid}
+                    fields["stage"] = "queue advance download"
+                    fields["chat_id"] = chat_id
+                    await send_log(format_report("Failed to fetch next queued track", fields, e))
+                    return await mystic.edit_text(_["call_6"])
+                if not file_path:
+                    fields = pop_failure(str(videoid)) or {"video_id": videoid}
+                    fields["stage"] = "queue advance download"
+                    fields["chat_id"] = chat_id
+                    await send_log(format_report("Failed to fetch next queued track", fields))
+                    return await mystic.edit_text(_["call_6"])
+                if not await validate_local_media(file_path):
+                    discard_file(file_path)
                     return await mystic.edit_text(_["call_6"])
                 if video:
                     stream = MediaStream(file_path, audio_parameters=AudioQuality.HIGH, video_parameters=VideoQuality.SD_480p)
                 else:
                     stream = MediaStream(file_path, audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
                 try:
-                    await client.play(chat_id, stream, config=GroupCallConfig(auto_start=False))
+                    await self._play(client, chat_id, stream)
                 except:
                     return await nand.send_message(
                         original_chat_id,
@@ -549,7 +490,7 @@ class Call(PyTgCalls):
                     else MediaStream(videoid, audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
                 )
                 try:
-                    await client.play(chat_id, stream, config=GroupCallConfig(auto_start=False))
+                    await self._play(client, chat_id, stream)
                 except:
                     return await nand.send_message(
                         original_chat_id,
@@ -570,7 +511,7 @@ class Call(PyTgCalls):
                 else:
                     stream = MediaStream(queued, audio_parameters=AudioQuality.HIGH, video_flags=MediaStream.Flags.IGNORE)
                 try:
-                    await client.play(chat_id, stream, config=GroupCallConfig(auto_start=False))
+                    await self._play(client, chat_id, stream)
                 except:
                     return await nand.send_message(
                         original_chat_id,
@@ -652,7 +593,7 @@ class Call(PyTgCalls):
         async def stream_services_handler(client, update):
             if not db.get(update.chat_id) and not await is_active_chat(update.chat_id):
                 return
-            LOGGER(__name__).warning(
+            LOGGER(__name__).info(
                 "Assistant left the voice chat %s (status: %s); clearing stale playback state",
                 update.chat_id,
                 update.status,
@@ -661,8 +602,6 @@ class Call(PyTgCalls):
                 await _clear_(update.chat_id)
 
         async def stream_end_handler(client, update: StreamEnded):
-            if update.chat_id in self._prejoin_tasks:
-                return
             await self.change_stream(client, update.chat_id)
 
         for client in clients:

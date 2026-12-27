@@ -1,4 +1,5 @@
                                   
+import html
 import json
 import re
 import subprocess
@@ -29,7 +30,6 @@ def get_readable_time(seconds: int) -> str:
 
 
 def convert_bytes(size: float) -> str:
-    """humanize size"""
     if not size:
         return ""
     power = 1024
@@ -122,6 +122,41 @@ async def with_autoplay_status(text: str, chat_id: int) -> str:
     return text
 
 
+_SMALL_CAPS = dict(
+    zip(
+        "abcdefghijklmnopqrstuvwxyz",
+        [
+            "ᴀ", "ʙ", "ᴄ", "ᴅ", "ᴇ", "ғ", "ɢ", "ʜ", "ɪ", "ᴊ", "ᴋ", "ʟ", "ᴍ",
+            "ɴ", "ᴏ", "ᴘ", "ᴏ̨", "ʀ", "s", "ᴛ", "ᴜ", "ᴠ", "ᴡ", "x", "ʏ", "ᴢ",
+        ],
+    )
+)
+
+
+def small_caps(text):
+    def convert(match):
+        word = match.group(0)
+        if word == "II":
+            return word
+        return "".join(_SMALL_CAPS[char.lower()] for char in word)
+
+    return re.sub(r"[A-Za-z]+", convert, str(text))
+
+
+def searching_text(_, channel=None, query=None):
+    clean = " ".join(str(query or "").replace("-v", " ").split())
+    if len(clean) > 45:
+        clean = clean[:42] + "..."
+    if channel:
+        text = _["play_2"].format(channel)
+        if clean:
+            text += f"\n\n<b>»</b> <code>{html.escape(clean)}</code>"
+        return text
+    if clean:
+        return _["play_1_query"].format(html.escape(clean))
+    return _["play_1"]
+
+
 def check_duration(file_path):
     command = [
         "ffprobe",
@@ -134,9 +169,22 @@ def check_duration(file_path):
         file_path,
     ]
 
-    pipe = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    out, err = pipe.communicate()
-    _json = json.loads(out)
+    pipe = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        out, err = pipe.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        pipe.kill()
+        pipe.communicate()
+        return "Unknown"
+    try:
+        _json = json.loads(out)
+    except ValueError:
+        return "Unknown"
 
     if "format" in _json:
         if "duration" in _json["format"]:

@@ -2,14 +2,18 @@ import asyncio
 
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import (
+    ChannelInvalid,
+    ChannelPrivate,
     ChatAdminRequired,
     InviteRequestSent,
+    PeerIdInvalid,
+    RPCError,
     UserAlreadyParticipant,
     UserNotParticipant,
 )
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from ShrutixMusic import YouTube, nand
+from ShrutixMusic import LOGGER, YouTube, nand
 from ShrutixMusic.misc import SUDOERS
 from ShrutixMusic.utils.database import (
     get_assistant,
@@ -26,9 +30,61 @@ from strings import get_string
 
 links = {}
 
+def _write_forbidden(error, chat_id):
+    if getattr(error, "ID", None) != "CHAT_WRITE_FORBIDDEN":
+        return False
+    LOGGER(__name__).warning(
+        "Cannot send messages in chat %s (CHAT_WRITE_FORBIDDEN); ignoring the command.",
+        chat_id,
+    )
+    return True
+
+
+
+async def _prime_peer(userbot):
+    username = getattr(userbot, "username", None)
+    if not username:
+        return
+    try:
+        await nand.get_users(username)
+    except Exception:
+        pass
+
+
+async def _assistant_member(userbot, chat_id):
+    for attempt in range(2):
+        try:
+            return await nand.get_chat_member(chat_id, userbot.id)
+        except (PeerIdInvalid, KeyError):
+            if attempt == 0:
+                await _prime_peer(userbot)
+    try:
+        return await userbot.get_chat_member(chat_id, "me")
+    except (PeerIdInvalid, KeyError, ChannelInvalid, ChannelPrivate):
+        raise UserNotParticipant()
+
+
+PENDING_TRACKS = {}
+
+
+async def _track_then_prefetch(source, video, prefetch):
+    result = await YouTube.track(source)
+    if prefetch:
+        YouTube.prefetch(result[1], video)
+    return result
+
+
+def _drop_pending(key):
+    PENDING_TRACKS.pop(key, None)
+
+
+def _consume(task):
+    if not task.cancelled():
+        task.exception()
+
 
 def PlayWrapper(command):
-    async def wrapper(client, message):
+    async def run(client, message):
         language = await get_lang(message.chat.id)
         _ = get_string(language)
         if message.sender_chat:
@@ -50,11 +106,6 @@ def PlayWrapper(command):
                     text=f"{nand.mention} ɪs ᴜɴᴅᴇʀ ᴍᴀɪɴᴛᴇɴᴀɴᴄᴇ, ᴠɪsɪᴛ <a href={SUPPORT_CHAT}>sᴜᴘᴘᴏʀᴛ ᴄʜᴀᴛ</a> ғᴏʀ ᴋɴᴏᴡɪɴɢ ᴛʜᴇ ʀᴇᴀsᴏɴ.",
                 )
 
-        try:
-            await message.delete()
-        except:
-            pass
-
         audio_telegram = (
             (message.reply_to_message.audio or message.reply_to_message.voice)
             if message.reply_to_message
@@ -66,6 +117,37 @@ def PlayWrapper(command):
             else None
         )
         url = await YouTube.url(message)
+        if (
+            url
+            and message.command[0][0] != "c"
+            and "playlist" not in url
+            and not await is_active_chat(message.chat.id)
+        ):
+            YouTube.prefetch(url, message.command[0][0] == "v")
+        if audio_telegram is None and video_telegram is None:
+            source = None
+            if url:
+                if "playlist" not in url and await YouTube.exists(url):
+                    source = url
+            else:
+                parts = (message.text or "").split(None, 1)
+                if len(parts) > 1:
+                    source = parts[1]
+                    if "-v" in source:
+                        source = source.replace("-v", "")
+            if source:
+                key = (message.chat.id, message.id)
+                should_prefetch = message.command[0][0] != "c" and not await is_active_chat(
+                    message.chat.id
+                )
+                task = asyncio.ensure_future(
+                    _track_then_prefetch(
+                        source, message.command[0][0] == "v", should_prefetch
+                    )
+                )
+                task.add_done_callback(_consume)
+                PENDING_TRACKS[key] = task
+                asyncio.get_running_loop().call_later(120, _drop_pending, key)
         if audio_telegram is None and video_telegram is None and url is None:
             if len(message.command) < 2:
                 if "stream" in message.command:
@@ -116,7 +198,7 @@ def PlayWrapper(command):
             userbot = await get_assistant(chat_id)
             try:
                 try:
-                    get = await nand.get_chat_member(chat_id, userbot.id)
+                    get = await _assistant_member(userbot, chat_id)
                 except ChatAdminRequired:
                     return await message.reply_text(_["call_1"])
                 if (
@@ -190,5 +272,12 @@ def PlayWrapper(command):
             url,
             fplay,
         )
+
+    async def wrapper(client, message):
+        try:
+            return await run(client, message)
+        except RPCError as e:
+            if not _write_forbidden(e, message.chat.id):
+                raise
 
     return wrapper

@@ -7,8 +7,13 @@ from uuid import uuid4
 import config
 from ShrutixMusic import Carbon, YouTube, nand
 from ShrutixMusic.core.call import Shruti
+from ShrutixMusic.core.error_logger import format_report, pop_failure, send_log
 from ShrutixMusic.misc import db
-from ShrutixMusic.utils.database import add_active_video_chat, is_active_chat
+from ShrutixMusic.utils.database import (
+    add_active_video_chat,
+    is_active_chat,
+    is_thumb_enabled,
+)
 from ShrutixMusic.utils.exceptions import AssistantErr
 from ShrutixMusic.utils.inline import close_markup
 from ShrutixMusic.utils.pastebin import ShrutiBin
@@ -21,17 +26,26 @@ from ShrutixMusic.utils.stream.queue import put_queue, put_queue_index
 from ShrutixMusic.utils.thumbnails import get_thumb
 
 
-async def _fetch(_, chat_id, vidid, mystic, video):
+async def _fetch(_, chat_id, vidid, mystic, video, live=True):
     status = True if video else None
     task = asyncio.ensure_future(
-        YouTube.download(vidid, mystic, videoid=True, video=status)
+        YouTube.download(vidid, mystic, videoid=True, video=status, live=live)
     )
-    await Shruti.await_prejoin(chat_id)
+    task_error = None
     try:
         file_path, direct = await task
-    except Exception:
+    except Exception as e:
         file_path, direct = None, False
+        task_error = e
     if not file_path:
+        fields = pop_failure(str(vidid)) or {
+            "stage": "download",
+            "video_id": vidid,
+            "reason": "No download report was recorded",
+        }
+        fields["chat_id"] = chat_id
+        fields["video"] = bool(video)
+        await send_log(format_report("Failed to fetch track (download)", fields, task_error))
         raise AssistantErr(_["play_14"])
     return file_path, direct
 
@@ -199,12 +213,16 @@ async def _stream(
         duration_min = result["duration_min"]
         thumbnail = result["thumb"]
         status = True if video else None
+        already_active = await is_active_chat(chat_id)
+        thumb_on = await is_thumb_enabled(original_chat_id)
         thumb_task = (
             None
-            if await is_active_chat(chat_id)
+            if already_active or not thumb_on
             else asyncio.ensure_future(get_thumb(vidid))
         )
-        file_path, direct = await _fetch(_, chat_id, vidid, mystic, video)
+        file_path, direct = await _fetch(
+            _, chat_id, vidid, mystic, video, live=not already_active
+        )
         async with Shruti.chat_lock(chat_id):
             if await is_active_chat(chat_id):
                 await put_queue(
@@ -243,7 +261,11 @@ async def _stream(
                     "video" if video else "audio",
                     forceplay=forceplay,
                 )
-                img = await (thumb_task if thumb_task else get_thumb(vidid))
+                img = (
+                    await (thumb_task if thumb_task else get_thumb(vidid))
+                    if thumb_on
+                    else None
+                )
                 run = await send_now_playing_rich(
                     nand,
                     chat_id,
