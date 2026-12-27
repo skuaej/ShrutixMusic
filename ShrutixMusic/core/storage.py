@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import gc
 import os
 import shutil
 import sqlite3
@@ -19,14 +20,14 @@ def _int_env(name, default):
         return default
 
 
-MIN_FREE_MB = _int_env("MIN_FREE_MB", 400)
-MAX_CACHE_MB = _int_env("MAX_CACHE_MB", 2048)
-FILE_TTL_MIN = _int_env("FILE_TTL_MIN", 120)
-JANITOR_INTERVAL = _int_env("JANITOR_INTERVAL", 60)
-MAX_DISK_USAGE_PCT = float(os.environ.get("MAX_DISK_USAGE_PCT", "78"))
-DISK_TRIM_TO_PCT = float(os.environ.get("DISK_TRIM_TO_PCT", "65"))
-RECENT_GUARD = 300
-RECENT_GUARD_AGGRESSIVE = 60
+MIN_FREE_MB = _int_env("MIN_FREE_MB", 250)
+MAX_CACHE_MB = _int_env("MAX_CACHE_MB", 350)
+FILE_TTL_MIN = _int_env("FILE_TTL_MIN", 90)
+JANITOR_INTERVAL = _int_env("JANITOR_INTERVAL", 30)
+MAX_DISK_USAGE_PCT = float(os.environ.get("MAX_DISK_USAGE_PCT", "75"))
+DISK_TRIM_TO_PCT = float(os.environ.get("DISK_TRIM_TO_PCT", "58"))
+RECENT_GUARD = 180
+RECENT_GUARD_AGGRESSIVE = 45
 
 
 def disk_usage_pct(path="."):
@@ -119,7 +120,12 @@ def cleanup(startup=False, aggressive=False):
     high_disk = used_pct >= MAX_DISK_USAGE_PCT
     guard = 0 if (startup or high_disk) else (RECENT_GUARD_AGGRESSIVE if aggressive else RECENT_GUARD)
     ttl = 0 if (startup or aggressive or high_disk) else FILE_TTL_MIN * 60
-    entries = sorted(_iter_files(), key=lambda entry: entry[2])
+    def _evict_key(entry):
+        path, size, mtime = entry
+        is_heavy = 0 if path.endswith((".mp4", ".mkv", ".webm", ".part", ".temp")) or "playback" in path else 1
+        return (is_heavy, mtime, -size)
+
+    entries = sorted(_iter_files(), key=_evict_key)
     removed = 0
     freed = 0
     candidates = []
@@ -160,6 +166,7 @@ def cleanup(startup=False, aggressive=False):
             freed += size
             total -= size
     if removed:
+        gc.collect()
         LOGGER(__name__).info(
             "Storage cleanup removed %s file(s), freed %.1f MB (disk=%.1f%%)",
             removed,

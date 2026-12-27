@@ -17,7 +17,11 @@ try:
 except Exception:
     remember_failure = None
 
-API_URL = os.environ.get("API_URL", "https://apis-vgdq.onrender.com").rstrip("/")
+API_URL = (
+    os.environ.get("API_URL")
+    or os.environ.get("SHRUTI_API_URL")
+    or "https://apis-vgdq.onrender.com"
+).rstrip("/")
 API_KEY = os.environ.get("API_KEY", "")  # Optional compatibility export; Render API requires no key
 
 DOWNLOAD_DIR = "downloads"
@@ -34,9 +38,22 @@ _SEARCH_CACHE_TTL = 300
 _HTTP_SESSIONS = {}
 _SEARCH_SEMS = {}
 _DOWNLOAD_SEMS = {}
+_DISK_FILE_SEMS = {}
 _KEEPALIVE_TASKS = {}
 _SERVER_LOAD_LEVEL = "normal"
 _VIDEOS_SEARCH_FAIL_UNTIL = 0.0
+
+
+def _prune_ram_caches():
+    try:
+        now = asyncio.get_running_loop().time()
+    except Exception:
+        return
+    for cache, ttl, cap in ((_LIVE_URL_CACHE, _LIVE_URL_TTL, 250), (_SEARCH_CACHE, _SEARCH_CACHE_TTL, 250)):
+        for k in [k for k, (ts, _) in list(cache.items()) if now - ts >= ttl]:
+            cache.pop(k, None)
+        while len(cache) > cap:
+            cache.pop(next(iter(cache)))
 
 
 async def _render_keepalive_loop():
@@ -91,7 +108,7 @@ def _get_http_session() -> aiohttp.ClientSession:
         return sess
     for k in [k for k, s in _HTTP_SESSIONS.items() if s.closed]:
         _HTTP_SESSIONS.pop(k, None)
-    connector = aiohttp.TCPConnector(limit=48, ttl_dns_cache=300, keepalive_timeout=60)
+    connector = aiohttp.TCPConnector(limit=64, limit_per_host=32, ttl_dns_cache=300, keepalive_timeout=60)
     sess = aiohttp.ClientSession(connector=connector)
     _HTTP_SESSIONS[key] = sess
     _ensure_keepalive_task()
@@ -350,7 +367,7 @@ async def _live_url_impl(video_id: str, kind: str, timeout: int = 75) -> Union[s
             return saved_url
         _LIVE_URL_CACHE.pop(cache_key, None)
 
-    async with _loop_sem(_DOWNLOAD_SEMS, 4):
+    async with _loop_sem(_DOWNLOAD_SEMS, 16):
         session = _get_http_session()
         dl_params = _build_download_params(video_id, kind, wait=True, wait_timeout=16)
         dl_data = await _get_json_with_wakeup(
@@ -370,8 +387,7 @@ async def _live_url_impl(video_id: str, kind: str, timeout: int = 75) -> Union[s
         stream_url = f"{API_URL}/stream/{video_id}?type={kind}&token={token}"
         if dl_data.get("ready"):
             _LIVE_URL_CACHE[cache_key] = (asyncio.get_running_loop().time(), stream_url)
-            if len(_LIVE_URL_CACHE) > 200:
-                _LIVE_URL_CACHE.pop(next(iter(_LIVE_URL_CACHE)))
+            _prune_ram_caches()
             return stream_url
 
         status_params = {"type": kind}
@@ -430,7 +446,7 @@ async def _download_media_impl(video_id: str, kind: str, timeout: int) -> str:
     temp_path = os.path.join(DOWNLOAD_DIR, f"{video_id}.{kind}.part")
 
     try:
-        async with _loop_sem(_DOWNLOAD_SEMS, 4):
+        async with _loop_sem(_DISK_FILE_SEMS, 3):
             session = _get_http_session()
             dl_params = _build_download_params(video_id, kind, wait=True, wait_timeout=15)
             dl_data = await _get_json_with_wakeup(
@@ -667,7 +683,7 @@ class YouTubeAPI:
         async def _run():
             global _VIDEOS_SEARCH_FAIL_UNTIL
             items = []
-            async with _loop_sem(_SEARCH_SEMS, 4):
+            async with _loop_sem(_SEARCH_SEMS, 16):
                 # Skip slow local VideosSearch when it recently timed out; use Render /search directly.
                 if VideosSearch is not None and asyncio.get_running_loop().time() >= _VIDEOS_SEARCH_FAIL_UNTIL:
                     try:

@@ -95,20 +95,23 @@ class Call(PyTgCalls):
         self._chat_locks = {}
 
     def _adaptive_qualities(self, video: bool = False):
-        """Lower video/audio bitrate automatically under high concurrent VC or CPU load to prevent audio dropouts."""
+        """Lower video/audio bitrate automatically under high concurrent VC, CPU, or 1GB RAM pressure."""
+        cpu_pct = 0.0
+        mem_pct = 0.0
         try:
             import psutil
             cpu_pct = psutil.cpu_percent(interval=None)
+            mem_pct = psutil.virtual_memory().percent
         except Exception:
-            cpu_pct = 0.0
+            pass
         active_chats = sum(1 for q in db.values() if q)
         active_videos = sum(
             1 for q in db.values()
             if q and str((q[0] or {}).get("streamtype") or "").lower() == "video"
         )
-        if active_chats >= 5 or active_videos >= 3 or cpu_pct >= 88.0:
-            return AudioQuality.MEDIUM, (VideoQuality.SD_360p if video else None)
-        if active_chats >= 3 or active_videos >= 2 or cpu_pct >= 75.0:
+        if active_chats >= 8 or active_videos >= 4 or cpu_pct >= 82.0 or mem_pct >= 82.0:
+            return AudioQuality.LOW, (VideoQuality.SD_360p if video else None)
+        if active_chats >= 3 or active_videos >= 2 or cpu_pct >= 65.0 or mem_pct >= 72.0:
             return AudioQuality.MEDIUM, (VideoQuality.SD_360p if video else None)
         return AudioQuality.HIGH, (VideoQuality.SD_480p if video else None)
 
