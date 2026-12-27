@@ -9,10 +9,12 @@ from py_yt import VideosSearch, Playlist
 import aiohttp
 
 API_URL = os.environ.get("API_URL", "https://apis-vgdq.onrender.com").rstrip("/")
+API_KEY = os.environ.get("API_KEY", "")  # Optional compatibility export; Render API requires no key
 
 DOWNLOAD_DIR = "downloads"
 RETRYABLE_HTTP_STATUS = (408, 425, 429, 500, 502, 503, 504)
 VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|live/|embed/|v/)([a-zA-Z0-9_-]{11})")
+YOUTUBE_URL_RE = re.compile(r"(?:youtube\.com|youtu\.be)")
 
 
 def _env_dir(name: str) -> str:
@@ -120,26 +122,84 @@ def _pick_480p_video_format_id(details_data: dict) -> Union[str, None]:
     return str(best.get("format_id") or "").strip() or None
 
 
-async def _fetch_details_json(session: aiohttp.ClientSession, video_id: str, timeout: int) -> dict:
+async def _get_json_with_wakeup(
+    session: aiohttp.ClientSession,
+    url: str,
+    params: dict = None,
+    timeout: int = 90,
+    max_attempts: int = 5,
+) -> dict:
+    """GET JSON while tolerating Render Free cold-start HTML/502/503/504 responses."""
     req_timeout = aiohttp.ClientTimeout(total=min(timeout, 90))
-    for attempt in range(3):
+    for attempt in range(max_attempts):
         try:
-            async with session.get(f"{API_URL}/details/{video_id}", timeout=req_timeout) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if isinstance(data, dict) and data.get("success"):
-                        return data
-                    return {}
-                if resp.status in RETRYABLE_HTTP_STATUS and attempt < 2:
-                    await asyncio.sleep(2)
+            async with session.get(url, params=params, timeout=req_timeout) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if resp.status == 200 and "json" in ctype:
+                    data = await resp.json(content_type=None)
+                    return data if isinstance(data, dict) else {}
+                # Render waking interstitial serves 200 text/html or 502/503/504 temporarily.
+                if (resp.status in RETRYABLE_HTTP_STATUS or "html" in ctype) and attempt < max_attempts - 1:
+                    await asyncio.sleep(min(8, 3 + attempt * 2))
                     continue
                 return {}
         except Exception:
-            if attempt < 2:
-                await asyncio.sleep(2)
+            if attempt < max_attempts - 1:
+                await asyncio.sleep(3)
                 continue
             return {}
     return {}
+
+
+async def _fetch_details_json(session: aiohttp.ClientSession, video_id: str, timeout: int) -> dict:
+    data = await _get_json_with_wakeup(
+        session,
+        f"{API_URL}/details/{video_id}",
+        timeout=timeout,
+        max_attempts=4,
+    )
+    return data if data.get("success") else {}
+
+
+async def _api_search_tracks(query: str, limit: int = 1) -> list:
+    """Resolve metadata for a query or YouTube URL via Render API (/info or /search)."""
+    raw = (query or "").strip()
+    if not raw:
+        return []
+    vid = _extract_video_id(raw) if (YOUTUBE_URL_RE.search(raw) or re.fullmatch(r"[a-zA-Z0-9_-]{11}", raw)) else ""
+    async with aiohttp.ClientSession() as session:
+        if vid and re.fullmatch(r"[a-zA-Z0-9_-]{11}", vid):
+            data = await _get_json_with_wakeup(session, f"{API_URL}/info/{vid}", timeout=60, max_attempts=4)
+            if data.get("success"):
+                return [{
+                    "id": data.get("video_id") or vid,
+                    "title": data.get("title") or "Unknown",
+                    "duration": data.get("duration") or "0:00",
+                    "duration_seconds": int(data.get("duration_seconds") or 0),
+                    "thumbnail": (data.get("thumbnail") or "").split("?")[0],
+                    "link": f"https://www.youtube.com/watch?v={data.get('video_id') or vid}",
+                }]
+        data = await _get_json_with_wakeup(
+            session,
+            f"{API_URL}/search",
+            params={"q": raw, "limit": max(1, min(20, int(limit)))},
+            timeout=60,
+            max_attempts=4,
+        )
+        out = []
+        for item in data.get("results") or []:
+            ivid = item.get("video_id")
+            if not ivid:
+                continue
+            out.append({
+                "id": ivid,
+                "title": item.get("title") or "Unknown",
+                "duration": item.get("duration") or "0:00",
+                "duration_seconds": int(item.get("duration_seconds") or 0),
+                "thumbnail": (item.get("thumbnail") or "").split("?")[0],
+                "link": f"https://www.youtube.com/watch?v={ivid}",
+            })
+        return out
 
 
 async def _download_media(link: str, kind: str, timeout: int) -> str:
@@ -179,20 +239,13 @@ async def _download_media(link: str, kind: str, timeout: int) -> str:
             if fmt_id:
                 dl_params["format_id"] = fmt_id
 
-            dl_data = None
-            for attempt in range(3):
-                async with session.get(
-                    f"{API_URL}/download",
-                    params=dl_params,
-                    timeout=aiohttp.ClientTimeout(total=min(timeout, 60)),
-                ) as dl_resp:
-                    if dl_resp.status == 200:
-                        dl_data = await dl_resp.json()
-                        break
-                    if dl_resp.status in RETRYABLE_HTTP_STATUS and attempt < 2:
-                        await asyncio.sleep(2)
-                        continue
-                    return None
+            dl_data = await _get_json_with_wakeup(
+                session,
+                f"{API_URL}/download",
+                params=dl_params,
+                timeout=min(timeout, 60),
+                max_attempts=4,
+            )
 
             token = (dl_data or {}).get("token")
             if not token:
@@ -338,46 +391,65 @@ class YouTubeAPI:
                         return entity.url
         return None
 
+    async def _search_results(self, link: str, limit: int = 1) -> list:
+        items = []
+        try:
+            results = VideosSearch(link, limit=limit)
+            raw = (await results.next()).get("result") or []
+            for r in raw:
+                if not r or not r.get("id"):
+                    continue
+                dur = r.get("duration") or "0:00"
+                thumbs = r.get("thumbnails") or []
+                thumb = (thumbs[0].get("url") if thumbs else "").split("?")[0]
+                items.append({
+                    "id": r["id"],
+                    "title": r.get("title") or "Unknown",
+                    "duration": dur,
+                    "duration_seconds": int(time_to_seconds(dur)) if dur else 0,
+                    "thumbnail": thumb,
+                    "link": r.get("link") or f"https://www.youtube.com/watch?v={r['id']}",
+                })
+        except Exception:
+            items = []
+        if not items:
+            items = await _api_search_tracks(link, limit=limit)
+        return items
+
     async def details(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
         if "&" in link:
             link = link.split("&")[0]
-        results = VideosSearch(link, limit=1)
-        for result in (await results.next())["result"]:
-            title = result["title"]
-            duration_min = result["duration"]
-            thumbnail = result["thumbnails"][0]["url"].split("?")[0]
-            vidid = result["id"]
-            duration_sec = int(time_to_seconds(duration_min)) if duration_min else 0
-        return title, duration_min, duration_sec, thumbnail, vidid
+        items = await self._search_results(link, limit=1)
+        if not items:
+            raise ValueError(f"No YouTube results found for {link}")
+        r = items[0]
+        return r["title"], r["duration"], r["duration_seconds"], r["thumbnail"], r["id"]
 
     async def title(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
         if "&" in link:
             link = link.split("&")[0]
-        results = VideosSearch(link, limit=1)
-        for result in (await results.next())["result"]:
-            return result["title"]
+        items = await self._search_results(link, limit=1)
+        return items[0]["title"] if items else None
 
     async def duration(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
         if "&" in link:
             link = link.split("&")[0]
-        results = VideosSearch(link, limit=1)
-        for result in (await results.next())["result"]:
-            return result["duration"]
+        items = await self._search_results(link, limit=1)
+        return items[0]["duration"] if items else None
 
     async def thumbnail(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
         if "&" in link:
             link = link.split("&")[0]
-        results = VideosSearch(link, limit=1)
-        for result in (await results.next())["result"]:
-            return result["thumbnails"][0]["url"].split("?")[0]
+        items = await self._search_results(link, limit=1)
+        return items[0]["thumbnail"] if items else None
 
     async def video(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
@@ -417,27 +489,51 @@ class YouTubeAPI:
             link = self.base + link
         if "&" in link:
             link = link.split("&")[0]
-        results = VideosSearch(link, limit=1)
-        for result in (await results.next())["result"]:
-            title = result["title"]
-            duration_min = result["duration"]
-            vidid = result["id"]
-            yturl = result["link"]
-            thumbnail = result["thumbnails"][0]["url"].split("?")[0]
+        items = await self._search_results(link, limit=1)
+        if not items:
+            raise ValueError(f"No YouTube results found for {link}")
+        r = items[0]
         track_details = {
-            "title": title,
-            "link": yturl,
-            "vidid": vidid,
-            "duration_min": duration_min,
-            "thumb": thumbnail,
+            "title": r["title"],
+            "link": r["link"],
+            "vidid": r["id"],
+            "duration_min": r["duration"],
+            "thumb": r["thumbnail"],
         }
-        return track_details, vidid
+        return track_details, r["id"]
 
     async def formats(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
         if "&" in link:
             link = link.split("&")[0]
+        vid = _extract_video_id(link)
+        if vid and re.fullmatch(r"[a-zA-Z0-9_-]{11}", vid):
+            async with aiohttp.ClientSession() as session:
+                details_data = await _fetch_details_json(session, vid, 60)
+            if details_data:
+                formats_available = []
+                for f in details_data.get("audio_formats") or []:
+                    formats_available.append({
+                        "format": f.get("label") or f.get("format_id"),
+                        "filesize": f.get("filesize"),
+                        "format_id": str(f.get("format_id")),
+                        "ext": f.get("ext") or "m4a",
+                        "format_note": f.get("quality_note") or "audio",
+                        "yturl": link,
+                    })
+                for f in details_data.get("video_formats") or []:
+                    if int(f.get("height") or 0) <= 480:
+                        formats_available.append({
+                            "format": f.get("label") or f.get("format_id"),
+                            "filesize": f.get("filesize"),
+                            "format_id": str(f.get("format_id")),
+                            "ext": f.get("ext") or "mp4",
+                            "format_note": f.get("quality_note") or "480p",
+                            "yturl": link,
+                        })
+                if formats_available:
+                    return formats_available, link
         ytdl_opts = {"quiet": True}
         ydl = yt_dlp.YoutubeDL(ytdl_opts)
         with ydl:
@@ -465,13 +561,11 @@ class YouTubeAPI:
             link = self.base + link
         if "&" in link:
             link = link.split("&")[0]
-        a = VideosSearch(link, limit=10)
-        result = (await a.next()).get("result")
-        title = result[query_type]["title"]
-        duration_min = result[query_type]["duration"]
-        vidid = result[query_type]["id"]
-        thumbnail = result[query_type]["thumbnails"][0]["url"].split("?")[0]
-        return title, duration_min, thumbnail, vidid
+        items = await self._search_results(link, limit=10)
+        if not items or query_type >= len(items):
+            raise IndexError(f"No slider result at index {query_type} for {link}")
+        r = items[query_type]
+        return r["title"], r["duration"], r["thumbnail"], r["id"]
 
     async def download(
         self,
